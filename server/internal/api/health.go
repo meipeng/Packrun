@@ -41,9 +41,19 @@ type healthReport struct {
 	Checks    map[string]healthCheck `json:"checks"`
 }
 
-// healthz 深检查：不仅证明进程活着，还要证明数据库可用可写、包目录可写、磁盘尚有空间。
+// healthz 公共探针：只返回可用状态，不向未鉴权请求暴露版本、容量与检查细节。
 // 任一硬性检查失败返回 503，便于负载均衡与监控直接判定不可用。
 func (a *App) healthz(c *gin.Context) {
+	report := a.buildHealth()
+	status := http.StatusOK
+	if report.Status != "ok" {
+		status = http.StatusServiceUnavailable
+	}
+	c.JSON(status, gin.H{"status": report.Status})
+}
+
+// healthDetail 鉴权后的完整健康报告：深检查数据库可用可写、包目录可写、磁盘尚有空间。
+func (a *App) healthDetail(c *gin.Context) {
 	report := a.buildHealth()
 	status := http.StatusOK
 	if report.Status != "ok" {

@@ -1,7 +1,8 @@
 server:
-  # 默认监听所有网卡，可直接用 http://<主机IP>:9000/packrun/ 访问；请用防火墙/安全组限制来源。
-  # 由同机 Nginx / frp 反代时改为 127.0.0.1:9000，只暴露回环。
-  addr: "0.0.0.0:9000"
+  # 默认只监听本机回环，适合本地调试或同机 Nginx / frp 反代。
+  # debug 模式禁止监听非回环地址；确需直接对外访问，请改用 release 模式并把 addr 设为 0.0.0.0:9000，
+  # 同时用防火墙/安全组限制来源。
+  addr: "127.0.0.1:9000"
   mode: debug
   # 对外部署子路径，默认 "/packrun"；如需域名根路径改为 "/"。
   # 需与启动脚本的 PACKRUN_BASE_PATH / Nginx location 保持一致，环境变量优先。
@@ -63,6 +64,17 @@ deploy:
   # 之后每次连接据此校验，指纹不匹配即拒绝（服务器重建后需在服务器管理中清除重新信任）。
   # 设为 false 时未登记指纹的服务器回退中控机 ~/.ssh/known_hosts 校验（存量兼容）。
   auto_trust_hostkey: true
+
+remote:
+  # 浏览器 SSH 终端与 SFTP 文件管理（仅 deploy.mode=ssh 时可用，local 沙箱下接口返回不可用）。
+  # 是否开放浏览器 SSH 终端；关闭后文件管理不受影响。
+  terminal_enabled: true
+  # 终端空闲断开时间（秒）：无输入输出超过该时长自动关闭会话，防僵尸连接泄漏凭据会话。
+  idle_timeout_seconds: 600
+  # 单用户同时打开的终端会话上限，超出后拒绝新连接。
+  max_sessions_per_user: 5
+  # SFTP 单文件上传上限（MB），超出直接拒绝。
+  upload_max_mb: 200
 
 bootstrap:
   # 首次启动自动创建的管理员，登录后请立即绑定动态口令并改密。

@@ -24,6 +24,18 @@ const router = createRouter({
         },
         { path: 'servers', name: 'servers', component: () => import('@/views/ServersView.vue'), meta: { title: '服务器' } },
         {
+          path: 'servers/:id/terminal',
+          name: 'server-terminal',
+          component: () => import('@/views/TerminalView.vue'),
+          meta: { title: '浏览器终端', roles: ['admin', 'deployer'] },
+        },
+        {
+          path: 'servers/:id/files',
+          name: 'server-files',
+          component: () => import('@/views/FilesView.vue'),
+          meta: { title: '文件管理', roles: ['admin', 'deployer'] },
+        },
+        {
           path: 'deploy',
           name: 'deploy',
           component: () => import('@/views/DeployWizardView.vue'),

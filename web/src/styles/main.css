@@ -88,3 +88,14 @@ body {
 .el-card {
   border-radius: 12px;
 }
+
+/* 弹窗宽度上限：窄屏下（含平板竖屏）不溢出视口，宽度仍按各弹窗自身 width 生效 */
+.el-dialog {
+  max-width: calc(100vw - 32px);
+}
+
+@media (max-width: 900px) {
+  .pr-page {
+    padding: 14px 14px 24px;
+  }
+}

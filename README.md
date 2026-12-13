@@ -42,8 +42,9 @@ start.sh           启动脚本（后台运行/停止、监听地址、子路径
 ## 快速上手：第一次发布
 
 下面按控制台里真实的菜单和按钮走一遍。前置条件：中控服务已启动，浏览器能打开
-`http://<主机IP>:9000/packrun/`（部署在域名根路径时去掉 `/packrun`）。想先无风险试跑，
-启动前设 `PACKRUN_DEPLOY_MODE=local`，包会落到 `data/sandbox/` 而不连真实服务器。
+`http://127.0.0.1:9000/packrun/`（默认只监听回环；需从其它主机直连时，改用 `release`
+模式并把 `server.addr` 设为 `0.0.0.0:9000`。部署在域名根路径时去掉 `/packrun`）。
+想先无风险试跑，启动前设 `PACKRUN_DEPLOY_MODE=local`，包会落到 `data/sandbox/` 而不连真实服务器。
 
 <p align="center">
   <img src="docs/images/wizard-steps.svg" alt="部署向导三步：选择目标、上传安装包、脚本与确认" width="100%">
@@ -169,10 +170,10 @@ PKG_GOARCH=arm64 make package   # ARM 服务器
 `deploy/` 样例配置，解压后即可按下方步骤启动。
 
 把 `server/bin/packrund` 与 `configs/config.yaml` 拷到中控机，用 systemd 只托管这一个
-进程即可。默认监听 `0.0.0.0:9000`、部署在 `/packrun` 子路径，可直接用
-`http://<主机IP>:9000/packrun/` 访问；请用防火墙或安全组限制来源，并按实际拓扑调整
-`server.trusted_proxies`。由同机 Nginx 反代时，把 `server.addr` 改回 `127.0.0.1:9000`
-只暴露回环。
+进程即可。默认监听 `127.0.0.1:9000`、部署在 `/packrun` 子路径，本机访问
+`http://127.0.0.1:9000/packrun/`；需从其它主机直连时，改用 `release` 模式并把
+`server.addr` 设为 `0.0.0.0:9000`，同时用防火墙或安全组限制来源，并按实际拓扑调整
+`server.trusted_proxies`。`debug` 模式禁止监听非回环地址。
 Nginx / frp 仅在需要 HTTPS 域名、公网穿透或独立限流时保留（见部署手册 §7、§8）。
 
 仓库根目录的 `start.sh` 可直接改配置后启动：
@@ -184,7 +185,7 @@ Nginx / frp 仅在需要 HTTPS 域名、公网穿透或独立限流时保留（�
 ./start.sh --print-nginx   # 按当前子路径打印 Nginx location 配置
 ```
 
-默认部署在 `/packrun` 子路径（访问 `http://<主机IP>:9000/packrun/`）。如需部署在域名根路径：
+默认部署在 `/packrun` 子路径（本机访问 `http://127.0.0.1:9000/packrun/`）。如需部署在域名根路径：
 
 ```bash
 PACKRUN_BASE_PATH=/ ./start.sh
@@ -263,8 +264,19 @@ export PACKRUN_DEPLOY_MODE=ssh
   由 `storage.max_total_mb` 限制（样例 20480MB）；单用户排队/执行中的任务数由
   `deploy.max_pending_per_user` 限制（样例 10）；解包时按目录 `maxSizeMB` 校验
   实际解压字节，并限制条目数 20000 条与默认 1GB 上限。
-- 默认监听 `0.0.0.0:9000`：直连时必须用防火墙或安全组限制来源；经 Nginx / frp 反代时
-  把 `server.addr` 改为 `127.0.0.1:9000` 只暴露回环，frps `proxyBindAddr = "127.0.0.1"`
+- 浏览器 SSH 终端与 SFTP 文件管理（仅 `deploy.mode=ssh` 可用）：复用服务器列表已登记的
+  凭据与指纹校验，凭据不落浏览器；角色仅 admin/deployer，数据范围与服务器一致；
+  WS 握手用 query 传 JWT，校验语义与 `Authorization` 完全一致（改密/禁用即时失效）；
+  生产环境开终端与 SFTP 写操作（上传/建目录/重命名/删除）需动态口令（`1428`）；
+  终端空闲自动断开（`remote.idle_timeout_seconds`，默认 600s）、单用户会话上限
+  （`remote.max_sessions_per_user`，默认 5）、SFTP 单文件上限（`remote.upload_max_mb`，
+  默认 200MB）；终端开关 `remote.terminal_enabled`（默认开）；打开终端、断开与全部
+  文件写操作均写 `audit_logs`（`terminal.open/close`、`file.*`）。
+- 反向代理需透传 WebSocket：`deploy/nginx.conf.example` 已含 `map $http_upgrade
+  $connection_upgrade` 与 `Upgrade/Connection` 头，`./start.sh --print-nginx` 输出同步。
+- 默认只监听 `127.0.0.1:9000`，且 `debug` 模式禁止监听非回环地址；需从其它主机直连时，
+  改用 `release` 模式并把 `server.addr` 设为 `0.0.0.0:9000`，同时用防火墙或安全组限制来源；
+  经 Nginx / frp 反代时保持回环监听，frps `proxyBindAddr = "127.0.0.1"`
   使 18080 仅监听本机，公网仅经 Nginx 的 443 进入；Nginx 侧启用 TLS 1.2/1.3、
   HSTS 与基础安全头，并对登录接口单独限流。
 - 依赖漏洞复跑：
@@ -284,7 +296,7 @@ export PACKRUN_DEPLOY_MODE=ssh
 
 ```yaml
 server:
-  addr: 0.0.0.0:9000   # 默认所有网卡；前置 Nginx 时改为 127.0.0.1:9000
+  addr: 127.0.0.1:9000  # 默认只监听回环；debug 模式禁止非回环，直连需 release 模式
   trusted_proxies:      # 仅同机回环代理可信任，否则清空
     - 127.0.0.1/32
     - ::1/128

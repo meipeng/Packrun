@@ -4,11 +4,50 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/packrun/packrun/internal/model"
 )
+
+// 秒传共享同一存储文件时，GC 只能回收记录，文件要等最后一条记录删除后才清理。
+func TestApplyPackageGCKeepsSharedFileUntilLastRecord(t *testing.T) {
+	_, _, db := newSecurityTestEnv(t)
+	dir := t.TempDir()
+	key := filepath.Join("202601", "shared.zip")
+	path := filepath.Join(dir, key)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("创建包目录失败: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("PK\x03\x04shared"), 0o600); err != nil {
+		t.Fatalf("写入共享文件失败: %v", err)
+	}
+
+	first := model.Package{Name: "a.zip", Kind: "zip", Size: 10, SHA256: strings.Repeat("a", 64), StorageKey: key, UploaderID: 1}
+	second := model.Package{Name: "b.zip", Kind: "zip", Size: 10, SHA256: strings.Repeat("a", 64), StorageKey: key, UploaderID: 1}
+	for _, p := range []*model.Package{&first, &second} {
+		if err := db.Create(p).Error; err != nil {
+			t.Fatalf("创建包记录失败: %v", err)
+		}
+	}
+
+	removed, freed, failed := applyPackageGC(db, dir, []gcDecision{{Pkg: first}})
+	if removed != 1 || failed != 0 || freed != 0 {
+		t.Fatalf("回收第一条记录结果不符: removed=%d freed=%d failed=%d", removed, freed, failed)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("仍有记录引用时不应删除共享文件: %v", err)
+	}
+
+	removed, freed, failed = applyPackageGC(db, dir, []gcDecision{{Pkg: second}})
+	if removed != 1 || failed != 0 || freed != second.Size {
+		t.Fatalf("回收最后一条记录结果不符: removed=%d freed=%d failed=%d", removed, freed, failed)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("最后一条记录回收后应删除共享文件: %v", err)
+	}
+}
 
 func TestPlanPackageGCKeepsRecentReleasesPerDirectory(t *testing.T) {
 	_, _, db := newSecurityTestEnv(t)

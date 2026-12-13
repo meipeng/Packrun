@@ -20,7 +20,7 @@ import (
 	"github.com/packrun/packrun/internal/model"
 )
 
-const maxPackageSize = 200 << 20 // 单包上限 200MB，与 NG 侧 client_max_body_size 保持一致
+const maxPackageSize = 512 << 20 // 单包上限 512MB，与 NG 侧 client_max_body_size 保持一致
 
 // packageRetentionDays 最近上传仅保留含当天在内的最近 3 天记录，超期自动清理。
 const packageRetentionDays = 3
@@ -32,6 +32,10 @@ func (a *App) uploadPackage(c *gin.Context) {
 	u := currentUser(c)
 	if u.Role == model.RoleAuditor {
 		forbidden(c, "审计角色不可上传安装包")
+		return
+	}
+	projectID := packageProjectIDFromQuery(c)
+	if !a.resolvePackageProject(c, u, projectID) {
 		return
 	}
 	// 声明长度已超限时直接拒绝，不必先读完整个请求体。
@@ -122,6 +126,7 @@ func (a *App) uploadPackage(c *gin.Context) {
 		SHA256:     sum,
 		StorageKey: key,
 		UploaderID: u.ID,
+		ProjectID:  projectID,
 	}
 	if err := a.DB.Create(&pkg).Error; err != nil {
 		os.Remove(dst)
@@ -224,9 +229,11 @@ func (a *App) packageDirExceedsQuota() bool {
 }
 
 // packageDirBytes 递归统计目录内普通文件的总字节数。
-func packageDirBytes(path string) (int64, error) {
+// 分片上传会话（.uploads）是未完成的临时数据，不计入包仓库占用。
+func packageDirBytes(root string) (int64, error) {
 	var total int64
-	err := filepath.WalkDir(path, func(_ string, entry os.DirEntry, walkErr error) error {
+	sessionsRoot := uploadSessionsRoot(root)
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
 				return nil
@@ -234,6 +241,9 @@ func packageDirBytes(path string) (int64, error) {
 			return walkErr
 		}
 		if entry.IsDir() {
+			if path == sessionsRoot {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		info, err := entry.Info()
@@ -298,11 +308,10 @@ func (a *App) deletePackage(c *gin.Context) {
 		return
 	}
 
-	if pkg.StorageKey != "" {
-		if err := os.Remove(filepath.Join(a.Cfg.Storage.PackageDir, pkg.StorageKey)); err != nil && !os.IsNotExist(err) {
-			internal(c, "删除安装包文件失败")
-			return
-		}
+	// 秒传会让多条包记录共享同一存储文件：还有其它记录引用时只删记录，保留文件。
+	if err := a.removePackageFile(pkg); err != nil {
+		internal(c, "删除安装包文件失败")
+		return
 	}
 	if err := a.DB.Delete(&pkg).Error; err != nil {
 		internal(c, "删除安装包记录失败")
@@ -313,8 +322,43 @@ func (a *App) deletePackage(c *gin.Context) {
 	ok(c, gin.H{"deleted": true})
 }
 
+// removePackageFile 删除包的底层文件。
+// 秒传会让多条包记录共享同一 storage_key，仍有其它记录引用时只删记录、保留文件。
+func (a *App) removePackageFile(pkg model.Package) error {
+	if pkg.StorageKey == "" {
+		return nil
+	}
+	var refs int64
+	if err := a.DB.Model(&model.Package{}).
+		Where("storage_key = ? AND id <> ?", pkg.StorageKey, pkg.ID).
+		Count(&refs).Error; err != nil {
+		return err
+	}
+	if refs > 0 {
+		return nil
+	}
+	if err := os.Remove(filepath.Join(a.Cfg.Storage.PackageDir, pkg.StorageKey)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (a *App) listPackages(c *gin.Context) {
 	q := a.DB.Where("created_at >= ?", packageRetentionCutoff(time.Now()))
+	// 最近上传按项目隔离：工作台带上 projectId 只返回该项目的包；
+	// 不带参数时保持全量（部署向导等场景由调用方显式传 projectId=0）。
+	if raw, exists := c.GetQuery("projectId"); exists {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id < 0 {
+			badRequest(c, "项目参数不正确")
+			return
+		}
+		if id > 0 && !a.canReadProject(currentUser(c), uint(id)) {
+			forbidden(c, "尚未被授权操作该项目")
+			return
+		}
+		q = q.Where("project_id = ?", id)
+	}
 	// 安装包按上传者隔离：发布者只看得到自己的包，避免包名与历史版本互相暴露；
 	// 管理员与审计员保留全局视野，便于排障与审计。
 	if u := currentUser(c); u != nil && u.Role != model.RoleAdmin && u.Role != model.RoleAuditor {
@@ -326,6 +370,28 @@ func (a *App) listPackages(c *gin.Context) {
 		return
 	}
 	ok(c, list)
+}
+
+// packageProjectIDFromQuery 读取上传请求携带的归属项目；缺省或非法值按 0（部署向导）处理。
+func packageProjectIDFromQuery(c *gin.Context) uint {
+	id, err := strconv.Atoi(strings.TrimSpace(c.Query("projectId")))
+	if err != nil || id < 0 {
+		return 0
+	}
+	return uint(id)
+}
+
+// resolvePackageProject 校验上传归属项目：0 表示部署向导上传，无需项目授权；
+// 非 0 时当前用户必须能访问该项目，避免把包挂到无权访问的项目下。
+func (a *App) resolvePackageProject(c *gin.Context, u *model.User, projectID uint) bool {
+	if projectID == 0 {
+		return true
+	}
+	if !a.canReadProject(u, projectID) {
+		forbidden(c, "尚未被授权操作该项目")
+		return false
+	}
+	return true
 }
 
 // canUsePackage 判断用户能否使用指定安装包：管理员与审计员不受限，其余只能用自己的上传。

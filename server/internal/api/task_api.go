@@ -272,6 +272,13 @@ func (a *App) countUnfinishedScriptRefs(scriptID uint) int64 {
 
 // ---------- 执行 ----------
 
+// 任务日志落库节流：窗口内产生的多行日志合并为一次 UPDATE，
+// 避免一段大输出被写成成千上万次 SQLite 小事务。
+const (
+	taskLogFlushInterval = 500 * time.Millisecond
+	taskLogFlushBytes    = 32 << 10
+)
+
 func (a *App) runTask(id uint) {
 	var task model.Task
 	if err := a.DB.First(&task, id).Error; err != nil {
@@ -364,12 +371,31 @@ func (a *App) runTask(id uint) {
 	var mu sync.Mutex
 	var current *model.TaskStep
 	var currentLog *stepLog
+	var logDirty bool
+	var logPending int
+	var logFlushedAt time.Time
+
+	// flushStepLogLocked 把当前步骤的累积日志合并成一次 UPDATE；调用方需持有 mu。
+	flushStepLogLocked := func() {
+		if !logDirty || current == nil || currentLog == nil {
+			return
+		}
+		current.Output = currentLog.String()
+		if err := a.DB.Model(current).Update("output", current.Output).Error; err != nil {
+			log.Printf("[task] 写入步骤日志失败 task_id=%d step_id=%d: %v", id, current.ID, err)
+		}
+		logDirty = false
+		logPending = 0
+		logFlushedAt = time.Now()
+	}
 
 	hooks := deploy.Hooks{
 		OnStep: func(name string) {
 			mu.Lock()
 			defer mu.Unlock()
 			ts := time.Now()
+			// 进入下一步前先把上一步剩余日志落库，避免最后几行丢失。
+			flushStepLogLocked()
 			if current != nil {
 				a.DB.Model(current).Updates(map[string]any{"status": "success", "finished_at": ts})
 			}
@@ -377,6 +403,9 @@ func (a *App) runTask(id uint) {
 			a.DB.Create(&step)
 			current = &step
 			currentLog = &stepLog{}
+			logDirty = false
+			logPending = 0
+			logFlushedAt = time.Time{}
 			seq++
 		},
 		OnLog: func(line string) {
@@ -387,8 +416,12 @@ func (a *App) runTask(id uint) {
 			}
 			// 单步日志有界保留（头 8KB + 尾 24KB），超长输出不会把数据库撑爆。
 			currentLog.add(line)
-			current.Output = currentLog.String()
-			a.DB.Model(current).Update("output", current.Output)
+			logDirty = true
+			logPending += len(line) + 1
+			// 按时间/体积节流：窗口内的多行日志只落库一次。
+			if logPending >= taskLogFlushBytes || time.Since(logFlushedAt) >= taskLogFlushInterval {
+				flushStepLogLocked()
+			}
 		},
 		OnStage: func(stage string, pct int) {
 			status := model.TaskUploading
@@ -417,6 +450,8 @@ func (a *App) runTask(id uint) {
 	err := a.Deployer.Deploy(ctx, req)
 
 	mu.Lock()
+	// 收尾 flush：确保最后一批日志在任务结束前落库。
+	flushStepLogLocked()
 	if current != nil {
 		ts := time.Now()
 		status := "success"
@@ -741,7 +776,7 @@ func RecoverInterruptedTasks(db *gorm.DB) ([]uint, int) {
 	now := time.Now()
 	for _, task := range tasks {
 		db.Model(&model.Task{}).Where("id = ?", task.ID).Updates(map[string]any{
-			"status": model.TaskInterrupted,
+			"status":  model.TaskInterrupted,
 			"message": "服务重启，任务执行中断；可在任务详情选择「继续执行」或「标记失败」",
 		})
 		db.Model(&model.TaskStep{}).Where("task_id = ? AND status = ?", task.ID, "running").

@@ -93,6 +93,27 @@ func canManageProject(u *model.User, p model.Project) bool {
 	return u.Role == model.RoleAdmin || p.OwnerID == u.ID
 }
 
+// isProjectDescendant 判断 candidateID 是否位于 projectID 的子树中（含直接子项目），
+// 用于阻止把项目移动到自己的子孙下形成环。
+func (a *App) isProjectDescendant(candidateID, projectID uint) bool {
+	cur := candidateID
+	// 防御历史脏数据成环：最多向上追溯 64 层。
+	for i := 0; i < 64 && cur != 0; i++ {
+		var p model.Project
+		if err := a.DB.Select("id", "parent_id").First(&p, cur).Error; err != nil {
+			return false
+		}
+		if p.ParentID == nil || *p.ParentID == 0 {
+			return false
+		}
+		if *p.ParentID == projectID {
+			return true
+		}
+		cur = *p.ParentID
+	}
+	return false
+}
+
 // loadProjectDirs 读取项目绑定的目录（含服务器信息）。
 func (a *App) loadProjectDirs(projectID uint) ([]ProjectDirView, error) {
 	var dirIDs []uint
@@ -167,9 +188,9 @@ func (a *App) projectView(p model.Project) (*ProjectView, error) {
 
 type createProjectReq struct {
 	Name        string `json:"name"`
-	Code        string `json:"code"`
 	Description string `json:"description"`
 	ScriptID    *uint  `json:"scriptId"`
+	ParentID    *uint  `json:"parentId"` // 上级项目，0/空表示顶层
 }
 
 func (a *App) listProjects(c *gin.Context) {
@@ -213,24 +234,19 @@ func (a *App) createProject(c *gin.Context) {
 		badRequest(c, "请填写项目名称")
 		return
 	}
-	code := strings.ToLower(strings.TrimSpace(req.Code))
-	if code == "" {
-		code = "project"
-	}
-	code = strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
-			return r
+	// 项目标识不接受客户端指定，由服务端随机生成并查重，保证唯一且规范。
+	var code string
+	for i := 0; i < 5; i++ {
+		candidate := "p-" + randomHex(4)
+		var dup int64
+		a.DB.Model(&model.Project{}).Where("code = ?", candidate).Count(&dup)
+		if dup == 0 {
+			code = candidate
+			break
 		}
-		return -1
-	}, code)
-	if code == "" {
-		badRequest(c, "项目标识仅支持小写字母、数字与连字符")
-		return
 	}
-	var dup int64
-	a.DB.Model(&model.Project{}).Where("code = ?", code).Count(&dup)
-	if dup > 0 {
-		fail(c, 409, CodeConflict, "项目标识已存在："+code)
+	if code == "" {
+		internal(c, "项目标识生成冲突，请重试")
 		return
 	}
 
@@ -248,10 +264,25 @@ func (a *App) createProject(c *gin.Context) {
 		scriptID = req.ScriptID
 	}
 
+	// 上级项目：仅做树形归属，父项目本身仍是可发布的独立项目。
+	var parentID *uint
+	if req.ParentID != nil && *req.ParentID > 0 {
+		var parent model.Project
+		if err := a.DB.First(&parent, *req.ParentID).Error; err != nil {
+			badRequest(c, "上级项目不存在")
+			return
+		}
+		if !a.canReadProject(u, parent.ID) {
+			forbidden(c, "尚未被授权访问上级项目")
+			return
+		}
+		parentID = req.ParentID
+	}
+
 	p := model.Project{
 		Name: strings.TrimSpace(req.Name), Code: code,
 		Description: strings.TrimSpace(req.Description),
-		OwnerID:     u.ID, ScriptID: scriptID, Version: "v0.0.0", Status: "active",
+		OwnerID:     u.ID, ParentID: parentID, ScriptID: scriptID, Version: "v0.0.0", Status: "active",
 	}
 	if err := a.DB.Create(&p).Error; err != nil {
 		internal(c, "创建项目失败")
@@ -296,6 +327,7 @@ type updateProjectReq struct {
 	Name         *string    `json:"name"`
 	Description  *string    `json:"description"`
 	ScriptID     *uint      `json:"scriptId"` // 0 表示解绑部署后脚本
+	ParentID     *uint      `json:"parentId"` // 0 表示移动到顶层
 	DirectoryIDs *[]uint    `json:"directoryIds"`
 	MemberIDs    *[]uint    `json:"memberIds"`
 	Policy       *policyReq `json:"policy"`
@@ -372,6 +404,32 @@ func (a *App) updateProject(c *gin.Context) {
 				return
 			}
 			updates["script_id"] = *req.ScriptID
+		}
+	}
+	// 上级项目调整：0 表示移到顶层；不允许挂到自己或自己的子孙下。
+	if req.ParentID != nil {
+		pid := *req.ParentID
+		switch {
+		case pid == 0:
+			updates["parent_id"] = nil
+		case pid == p.ID:
+			badRequest(c, "不能把项目设置为自己的上级项目")
+			return
+		default:
+			var parent model.Project
+			if err := a.DB.First(&parent, pid).Error; err != nil {
+				badRequest(c, "上级项目不存在")
+				return
+			}
+			if !a.canReadProject(u, parent.ID) {
+				forbidden(c, "尚未被授权访问上级项目")
+				return
+			}
+			if a.isProjectDescendant(pid, p.ID) {
+				badRequest(c, "不能把项目移动到自己的子项目下")
+				return
+			}
+			updates["parent_id"] = pid
 		}
 	}
 	if len(updates) > 0 {
@@ -463,6 +521,16 @@ func (a *App) deleteProject(c *gin.Context) {
 	}
 	if !canManageProject(u, p) {
 		forbidden(c, "仅管理员或项目创建者可删除项目")
+		return
+	}
+	// 树形删除只允许删叶子：有子项目时先要求清空或移走，避免误删整组部署配置。
+	var childCount int64
+	if err := a.DB.Model(&model.Project{}).Where("parent_id = ?", p.ID).Count(&childCount).Error; err != nil {
+		internal(c, "检查子项目失败")
+		return
+	}
+	if childCount > 0 {
+		badRequest(c, fmt.Sprintf("该项目下还有 %d 个子项目，请先删除或移走子项目", childCount))
 		return
 	}
 	a.DB.Where("project_id = ?", p.ID).Delete(&model.ProjectDirectory{})

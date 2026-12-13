@@ -7,7 +7,7 @@ func TestValidate(t *testing.T) {
 		validJWTSecret  = "0123456789abcdef0123456789abcdef" // 32 位
 		validAdminPass  = "S3cure-Admin-Pass"
 		shortJWTSecret  = "0123456789abcdef0123456789abcde" // 31 位
-		defaultPassword = defaultAdminPassword // 与 config 包常量同源，避免字面量
+		defaultPassword = defaultAdminPassword              // 与 config 包常量同源，避免字面量
 	)
 
 	tests := []struct {
@@ -21,6 +21,48 @@ func TestValidate(t *testing.T) {
 		{
 			name:   "debug 模式允许默认 JWT 密钥与默认 admin 口令",
 			mutate: func(c *Config) {},
+		},
+		{
+			name: "debug 模式允许 localhost",
+			mutate: func(c *Config) {
+				c.Server.Addr = "localhost:9000"
+			},
+		},
+		{
+			name: "debug 模式允许 IPv6 回环",
+			mutate: func(c *Config) {
+				c.Server.Addr = "[::1]:9000"
+			},
+		},
+		{
+			name: "debug 模式拒绝监听所有网卡",
+			mutate: func(c *Config) {
+				c.Server.Addr = "0.0.0.0:9000"
+			},
+			wantErr: true,
+		},
+		{
+			name: "debug 模式拒绝非回环地址",
+			mutate: func(c *Config) {
+				c.Server.Addr = "192.168.1.10:9000"
+			},
+			wantErr: true,
+		},
+		{
+			name: "debug 模式拒绝非法监听地址",
+			mutate: func(c *Config) {
+				c.Server.Addr = "9000"
+			},
+			wantErr: true,
+		},
+		{
+			name: "release 模式允许对外监听",
+			mutate: func(c *Config) {
+				c.Server.Mode = "release"
+				c.Auth.JWTSecret = validJWTSecret
+				c.Bootstrap.AdminPassword = validAdminPass
+				c.Server.Addr = "0.0.0.0:9000"
+			},
 		},
 		{
 			name: "release 模式拒绝默认 JWT 密钥",

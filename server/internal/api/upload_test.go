@@ -179,7 +179,7 @@ func TestUploadRejectsOversizedContentLength(t *testing.T) {
 	admin := mustCreateRoleUser(t, db, "admin", model.RoleAdmin, "*", "active")
 	token := mustToken(t, app, admin)
 
-	// 只声明超大长度，不真的构造 200MB 请求体：应在读包之前就拒绝。
+	// 只声明超大长度，不真的构造 512MB 请求体：应在读包之前就拒绝。
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/packages", strings.NewReader("PK"))
 	req.ContentLength = int64(maxPackageSize) + uploadMaxOverhead + 1
 	req.Header.Set("Content-Type", "multipart/form-data; boundary=x")

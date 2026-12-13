@@ -272,5 +272,7 @@ function onCommand(cmd: string) {
 .main {
   padding: 0;
   overflow-y: auto;
+  /* 预留滚动条槽位：内容高度变化时滚动条出现/消失不再改变内容宽度，避免栅格断点附近来回重排 */
+  scrollbar-gutter: stable;
 }
 </style>

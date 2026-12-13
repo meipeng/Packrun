@@ -22,6 +22,9 @@ func NewRouter(app *App) *gin.Engine {
 
 	v1 := r.Group("/api/v1")
 	v1.POST("/auth/login", app.login)
+	// 浏览器终端 WS：浏览器无法自定义 Authorization 头，handler 内用 query token
+	// 走与 authRequired 相同的 authenticateToken 校验，不经过 authed 组。
+	v1.GET("/servers/:id/terminal/ws", app.terminalWS)
 
 	authed := v1.Group("")
 	authed.Use(app.authRequired())
@@ -36,6 +39,7 @@ func NewRouter(app *App) *gin.Engine {
 		authed.POST("/auth/recovery-codes/regenerate", app.regenerateRecoveryCodes)
 
 		authed.GET("/overview", app.overview)
+		authed.GET("/health", app.healthDetail)
 
 		authed.GET("/projects", app.listProjects)
 		authed.POST("/projects", app.createProject)
@@ -58,6 +62,11 @@ func NewRouter(app *App) *gin.Engine {
 
 		authed.GET("/packages", app.listPackages)
 		authed.POST("/packages", app.uploadPackage)
+		authed.POST("/packages/quick", app.quickUploadPackage)
+		authed.POST("/packages/uploads", app.initPackageUpload)
+		authed.PUT("/packages/uploads/:id/chunks/:index", app.uploadPackageChunk)
+		authed.POST("/packages/uploads/:id/complete", app.completePackageUpload)
+		authed.POST("/packages/uploads/:id/abort", app.abortPackageUpload)
 		authed.DELETE("/packages/:id", app.deletePackage)
 
 		authed.GET("/tasks", app.listTasks)
@@ -67,12 +76,26 @@ func NewRouter(app *App) *gin.Engine {
 		authed.POST("/tasks/:id/resume", app.resumeTask)
 		authed.POST("/tasks/:id/mark-failed", app.markTaskFailed)
 		authed.DELETE("/tasks/:id", app.deleteTask)
+
+		// SFTP 文件管理：admin/deployer 可用；写操作在生产环境要求动态口令。
+		files := authed.Group("")
+		files.Use(requireRoles(model.RoleAdmin, model.RoleDeployer))
+		{
+			files.GET("/servers/:id/files", app.listServerFiles)
+			files.GET("/servers/:id/files/download", app.downloadServerFile)
+			files.POST("/servers/:id/files/upload", app.uploadServerFile)
+			files.POST("/servers/:id/files/mkdir", app.mkdirServerFile)
+			files.POST("/servers/:id/files/rename", app.renameServerFile)
+			files.POST("/servers/:id/files/delete", app.deleteServerFile)
+		}
 	}
 
 	// 管理员：配置类写操作
 	admin := authed.Group("")
 	admin.Use(requireRoles(model.RoleAdmin))
 	{
+		admin.GET("/local-ssh-keys", app.listLocalSSHKeys)
+
 		admin.POST("/servers", app.createServer)
 		admin.PUT("/servers/:id", app.updateServer)
 		admin.DELETE("/servers/:id", app.deleteServer)

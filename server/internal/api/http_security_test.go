@@ -53,6 +53,14 @@ func TestHealthzReturnsMinimalPayload(t *testing.T) {
 	if payload["status"] != "ok" {
 		t.Fatalf("/healthz status = %v，期望 ok", payload["status"])
 	}
+	if len(payload) != 1 {
+		t.Fatalf("/healthz 只应返回 status 字段，实际响应 = %s", w.Body.String())
+	}
+	for _, leaked := range []string{"version", "uptimeSec", "checks", "time"} {
+		if _, ok := payload[leaked]; ok {
+			t.Fatalf("/healthz 不应暴露 %s，实际响应 = %s", leaked, w.Body.String())
+		}
+	}
 }
 
 func TestSecurityHeadersOnAPIResponse(t *testing.T) {

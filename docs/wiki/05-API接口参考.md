@@ -84,6 +84,14 @@
 | PUT | `/api/v1/servers/:id` | 管理员 | 修改服务器 |
 | DELETE | `/api/v1/servers/:id` | 管理员 | 删除服务器及其目录 |
 | DELETE | `/api/v1/servers/:id/hostkey` | 管理员 | 清除已登记主机指纹 |
+| GET | `/api/v1/local-ssh-keys` | 管理员 | 扫描中控机 `~/.ssh` 私钥候选（仅元数据） |
+| GET | `/api/v1/servers/:id/terminal/ws?token=&otp=` | admin/deployer + 数据范围 | 浏览器终端 WebSocket（token 走 query，prod 需 otp） |
+| GET | `/api/v1/servers/:id/files?path=` | admin/deployer + 数据范围 | SFTP 列目录 |
+| GET | `/api/v1/servers/:id/files/download?path=` | admin/deployer + 数据范围 | SFTP 流式下载（审计 file.download） |
+| POST | `/api/v1/servers/:id/files/upload` | admin/deployer + 数据范围（prod 需 otp） | SFTP 上传（审计 file.upload） |
+| POST | `/api/v1/servers/:id/files/mkdir` | admin/deployer + 数据范围（prod 需 otp） | 新建目录（审计 file.mkdir） |
+| POST | `/api/v1/servers/:id/files/rename` | admin/deployer + 数据范围（prod 需 otp） | 重命名（审计 file.rename） |
+| POST | `/api/v1/servers/:id/files/delete` | admin/deployer + 数据范围（prod 需 otp） | 删除（recursive 递归；审计 file.delete） |
 | GET | `/api/v1/directories?serverId=` | 数据范围 | 目录列表 |
 | POST | `/api/v1/directories` | 管理员 | 新增目录 |
 | PUT | `/api/v1/directories/:id` | 管理员 | 修改目录策略 |
@@ -98,7 +106,12 @@
 | PUT | `/api/v1/scripts/:id` | 管理员 | 修改脚本（版本 +1） |
 | DELETE | `/api/v1/scripts/:id` | 管理员 | 删除脚本 |
 | GET | `/api/v1/packages` | 登录用户 | 最近 50 个安装包 |
-| POST | `/api/v1/packages` | 非审计员 | 上传 zip/jar（multipart） |
+| POST | `/api/v1/packages` | 非审计员 | 上传 zip/jar（multipart，兼容接口） |
+| POST | `/api/v1/packages/quick` | 非审计员 | 按 SHA256 秒传（命中已有文件则不传输内容） |
+| POST | `/api/v1/packages/uploads` | 非审计员 | 初始化/恢复分片上传会话 |
+| PUT | `/api/v1/packages/uploads/:id/chunks/:index` | 非审计员 | 上传单个 8MB 分片 |
+| POST | `/api/v1/packages/uploads/:id/complete` | 非审计员 | 合并分片、校验并登记安装包 |
+| POST | `/api/v1/packages/uploads/:id/abort` | 非审计员 | 放弃上传并清理分片 |
 | GET | `/api/v1/tasks` | 数据范围 | 任务分页列表 |
 | GET | `/api/v1/tasks/:id` | 数据范围 | 任务详情 + 步骤 |
 | POST | `/api/v1/tasks` | 非审计员 + 数据范围 | 创建单目标部署任务 |
@@ -457,6 +470,65 @@
 
 `DELETE /api/v1/servers/:id/hostkey` → `{"cleared":true}`。
 
+### 6.4 中控机本机私钥扫描
+
+`GET /api/v1/local-ssh-keys`（管理员）：
+
+```json
+{
+  "dir": "/home/packrun/.ssh",
+  "keys": [
+    {
+      "ref": "file:~/.ssh/id_ed25519",
+      "path": "/home/packrun/.ssh/id_ed25519",
+      "keyType": "ssh-ed25519",
+      "fingerprint": "SHA256:...",
+      "usable": true
+    }
+  ]
+}
+```
+
+扫描 packrund 运行账号的 `~/.ssh`，只返回路径、算法与指纹，不返回私钥内容；
+带 passphrase 的私钥 `usable=false` 并给出 `reason`。目录不存在时返回空 `keys`。
+
+## 6A. 浏览器终端与 SFTP 文件管理（SSH 模式专属）
+
+两个能力仅 `deploy.mode=ssh` 可用：local 沙箱模式下任何请求返回 400「仅 SSH 部署模式可用」。
+连接走服务器列表已登记的凭据与主机指纹校验（TOFU），凭据不落浏览器。
+权限统一为 admin/deployer + 服务器数据范围；生产环境（`env=prod`）写操作需动态口令，
+缺失/错误返回 `401 {code:1428}`（与部署语义一致）。
+
+### 6A.1 终端 WebSocket
+
+`GET /api/v1/servers/:id/terminal/ws?token=<JWT>&otp=<code>`
+
+- 浏览器 WebSocket 无法自定义 Authorization 头，token 走 query；服务端校验与
+  `Authorization` 完全一致（ParseToken → 用户存在 → TokenVersion → active），
+  改密/禁用即时失效。握手来源按 `server.allowed_origins` 白名单校验（无 Origin 仅 debug 放行）。
+- 连接成功后为二进制帧（终端输入/输出）；文本帧 JSON 控制消息：
+  - 上行 `{"type":"resize","cols":C,"rows":R}`：终端尺寸变化（自适应窗口后发送）；
+  - 下行 `{"type":"closed","reason":"..."}`：服务端断开通知（空闲超时、SSH 断开、会话结束等）。
+- 限额：`remote.terminal_enabled` 总开关；`remote.idle_timeout_seconds` 空闲断开（默认 600s）；
+  `remote.max_sessions_per_user` 单用户并发会话上限（默认 5，超出返回 429）。
+- 审计：`terminal.open`（建立）/ `terminal.close`（时长与断开原因）。
+
+### 6A.2 SFTP 文件管理
+
+- `GET /servers/:id/files?path=` → `{path, entries:[{name,size,mode,modTime,isDir}]}`；
+- `GET /servers/:id/files/download?path=` → `application/octet-stream` 流式响应；
+- `POST /servers/:id/files/upload`：multipart（`path`=目标文件完整绝对路径、`file`、
+  `otp`），受 `remote.upload_max_mb`（默认 200MB）限制，超限 413；写入失败自动清理远端残留；
+- `POST /servers/:id/files/mkdir`：`{path, otp}`；
+- `POST /servers/:id/files/rename`：`{from, to, otp}`；
+- `POST /servers/:id/files/delete`：`{path, recursive, otp}`；`recursive=true` 时递归删除
+  （pkg/sftp 无 RemoveAll，按 ReadDir 深度优先逐层删除）；`path=/` 一律拒绝。
+- 路径校验：拒 NUL、必须绝对路径、`path.Clean` 后仍为绝对路径；越界防护由 SSH 账号
+  自身的权限边界约束（与手工登录该服务器等价）。
+- 每请求独立 SFTP 拨号（与 ping/probe 一致），用完即关。
+- 审计：`file.download / file.upload / file.mkdir / file.rename / file.delete`，
+  target 记 `服务器名:路径`。
+
 ## 7. 目录接口
 
 `GET /api/v1/directories?serverId=1` → 目录数组。
@@ -510,7 +582,7 @@
 `POST /api/v1/packages`（`multipart/form-data`，字段名 `file`）：
 
 - 仅 `.zip` / `.jar`；
-- 单包 ≤ 200MB；
+- 单包 ≤ 512MB；
 - 文件头必须为 `PK\x03\x04`；
 - 包仓库总容量受 `storage.max_total_mb` 限制，超限返回 HTTP 507 / code 5001；
 - 成功返回包记录（含 `sha256`）。
@@ -525,6 +597,29 @@
   "createdAt": "..."
 }
 ```
+
+### 9.1 分片上传与秒传
+
+前端默认使用分片上传，单包大小、文件头与配额限制与 `POST /packages` 相同。
+
+1. `POST /api/v1/packages/quick`，请求 `{name,size,sha256}`。命中同一发布者已上传的相同文件时返回 `{hit:true,package}`，不再传输文件内容；未命中返回 `{hit:false}`。
+2. `POST /api/v1/packages/uploads`，请求 `{name,size,sha256}`，返回：
+
+```json
+{
+  "uploadId": "1b208343d06aa48589e638bd95ac0a11",
+  "chunkSize": 8388608,
+  "totalChunks": 3,
+  "received": [0],
+  "completed": false
+}
+```
+
+3. `PUT /api/v1/packages/uploads/:id/chunks/:index`，`Content-Type: application/octet-stream`，按 `chunkSize` 切片上传；重复上传同一分片幂等。
+4. `POST /api/v1/packages/uploads/:id/complete`，请求 `{sha256}`；服务端按序合并、校验大小/SHA256/ZIP 文件头后登记包记录。
+5. 失败放弃时调用 `POST /api/v1/packages/uploads/:id/abort`。
+
+上传请求可携带 `X-Upload-Token` 幂等令牌：同一令牌重试会恢复同一会话，`received` 返回已完成分片；已成功完成的令牌会直接返回原包记录。会话按用户隔离，未完成会话 24 小时后自动清理。秒传会让多条包记录共享同一底层文件，删除记录时只有最后一条引用会释放文件。
 
 ## 10. 任务接口
 

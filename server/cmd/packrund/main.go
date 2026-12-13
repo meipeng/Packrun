@@ -126,7 +126,7 @@ func main() {
 		Addr:              cfg.Server.Addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		// 单包上限 200MB，公网/隧道上传耗时可能远超 1 分钟，读超时需覆盖完整请求体；
+		// 单包上限 512MB，公网/隧道上传耗时可能远超 1 分钟，读超时需覆盖完整请求体；
 		// 写超时比读超时更宽，避免上传刚结束、响应写入时刚好超时。
 		ReadTimeout:    10 * time.Minute,
 		WriteTimeout:   15 * time.Minute,

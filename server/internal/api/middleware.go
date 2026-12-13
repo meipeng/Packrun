@@ -2,10 +2,14 @@ package api
 
 import (
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
+
+// serverFilesUploadRe SFTP 文件上传路径（/api/v1/servers/:id/files/upload）。
+var serverFilesUploadRe = regexp.MustCompile(`^/api/v1/servers/\d+/files/upload$`)
 
 // maxJSONBodyBytes 非上传类请求体的上限（1 MiB）。
 const maxJSONBodyBytes = 1 << 20
@@ -26,10 +30,18 @@ func bodyLimit() gin.HandlerFunc {
 	}
 }
 
-// isUploadRequest 上传接口使用 multipart，体积由包仓库配额控制，不在此处截断。
-// 仅按方法与路径判定，避免非上传接口通过伪造 multipart Content-Type 绕过体积限制。
+// isUploadRequest 上传接口的体积由包仓库配额、SFTP 上传上限与分片大小控制，不在此处截断。
+// 仅按方法与路径判定，避免非上传接口通过伪造 Content-Type 绕过体积限制。
 func isUploadRequest(c *gin.Context) bool {
-	return c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/v1/packages"
+	if c.Request.Method == http.MethodPost && c.Request.URL.Path == "/api/v1/packages" {
+		return true
+	}
+	if c.Request.Method == http.MethodPost && serverFilesUploadRe.MatchString(c.Request.URL.Path) {
+		return true
+	}
+	return c.Request.Method == http.MethodPut &&
+		strings.HasPrefix(c.Request.URL.Path, "/api/v1/packages/uploads/") &&
+		strings.Contains(c.Request.URL.Path, "/chunks/")
 }
 
 // securityHeaders 为所有响应补齐基础安全头，API 响应同时禁止缓存。
@@ -61,7 +73,7 @@ func cors(allowed []string) gin.HandlerFunc {
 			if exact || wildcard {
 				c.Header("Access-Control-Allow-Origin", origin)
 				c.Writer.Header().Add("Vary", "Origin")
-				c.Header("Access-Control-Allow-Headers", "Authorization,Content-Type,X-OTP,X-Requested-With")
+				c.Header("Access-Control-Allow-Headers", "Authorization,Content-Type,X-OTP,X-Requested-With,X-Upload-Token")
 				c.Header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
 				if exact {
 					c.Header("Access-Control-Allow-Credentials", "true")

@@ -22,14 +22,14 @@ const (
 
 // 任务状态机
 const (
-	TaskPending      = "pending"
-	TaskUploading    = "uploading"
-	TaskVerifying    = "verifying"
-	TaskExecuting    = "executing"
-	TaskInterrupted  = "interrupted" // 服务重启中断，待人工恢复或标记失败
-	TaskSuccess      = "success"
-	TaskFailed       = "failed"
-	TaskCanceled     = "canceled"
+	TaskPending     = "pending"
+	TaskUploading   = "uploading"
+	TaskVerifying   = "verifying"
+	TaskExecuting   = "executing"
+	TaskInterrupted = "interrupted" // 服务重启中断，待人工恢复或标记失败
+	TaskSuccess     = "success"
+	TaskFailed      = "failed"
+	TaskCanceled    = "canceled"
 )
 
 // 任务执行计划快照的归属阶段。
@@ -153,7 +153,7 @@ type Directory struct {
 	Owner              string    `gorm:"size:64" json:"owner"`
 	AllowOverwrite     bool      `json:"allowOverwrite"`
 	BackupBeforeDeploy bool      `json:"backupBeforeDeploy"`
-	CleanReplace       bool      `json:"cleanReplace"` // 干净替换：zip 解包时清理包内不存在的旧文件（仅限部署目录内）
+	CleanReplace       bool      `json:"cleanReplace"`                              // 干净替换：zip 解包时清理包内不存在的旧文件（仅限部署目录内）
 	PackageMode        string    `gorm:"size:16;default:unpack" json:"packageMode"` // unpack | upload，仅对 zip 生效
 	KeepReleases       int       `gorm:"default:3" json:"keepReleases"`
 	MaxSizeMB          int       `gorm:"default:1024" json:"maxSizeMB"`
@@ -182,6 +182,7 @@ type Project struct {
 	Code        string    `gorm:"size:64;not null" json:"code"`
 	Description string    `gorm:"size:255" json:"description"`
 	OwnerID     uint      `gorm:"index;not null" json:"ownerId"`
+	ParentID    *uint     `gorm:"index" json:"parentId"`                 // 上级项目，空表示顶层；仅用于工作台树形分组，父项目同样可发布
 	ScriptID    *uint     `json:"scriptId"`                              // 项目默认部署后脚本（postdeploy），发布时未单独指定则沿用
 	Version     string    `gorm:"size:24;default:v0.0.0" json:"version"` // 项目当前版本号，随发布批次推进
 	Status      string    `gorm:"size:16;default:active" json:"status"`
@@ -209,41 +210,42 @@ type Package struct {
 	SHA256     string    `gorm:"size:64;index" json:"sha256"`
 	StorageKey string    `gorm:"size:255" json:"-"`
 	UploaderID uint      `json:"uploaderId"`
+	ProjectID  uint      `gorm:"index" json:"projectId"` // 归属工作项目；0 表示部署向导上传
 	CreatedAt  time.Time `json:"createdAt"`
 }
 
 type Task struct {
-	ID               uint       `gorm:"primarykey" json:"id"`
-	TaskNo           string     `gorm:"uniqueIndex;size:40;not null" json:"taskNo"`
-	ServerID         uint       `gorm:"index" json:"serverId"`
-	ServerName       string     `gorm:"size:64" json:"serverName"`
-	DirectoryID      uint       `json:"directoryId"`
-	TargetPath       string     `gorm:"size:512" json:"targetPath"`
-	PackageID        uint       `json:"packageId"`
-	PackageName      string     `gorm:"size:255" json:"packageName"`
-	PreScriptID      *uint      `json:"preScriptId"`
-	PreScriptName    string     `gorm:"size:64" json:"preScriptName"`
-	PreScriptVersion int        `json:"preScriptVersion"`
-	ScriptID         *uint      `json:"scriptId"`
-	ScriptName       string     `gorm:"size:64" json:"scriptName"`
-	ScriptVersion    int        `json:"scriptVersion"`
-	ProjectID        uint       `gorm:"index" json:"projectId"`       // 归属工作项目；0 表示部署向导发起
-	BatchNo          string     `gorm:"size:40;index" json:"batchNo"` // 项目发布批次号：同批次 = 一次历史记录
-	Kind             string     `gorm:"size:16;default:deploy" json:"kind"`
-	ProjectVersion   string     `gorm:"size:24" json:"projectVersion"` // 该批次对应的项目版本
-	Remark           string     `gorm:"size:255" json:"remark"`        // 如：回滚自 vX.Y.Z
-	OperatorID       uint       `json:"operatorId"`
-	Operator         string     `gorm:"size:64" json:"operator"`
-	Status           string     `gorm:"size:24;index" json:"status"`
-	Stage            string     `gorm:"size:64" json:"stage"`
-	Progress         int        `json:"progress"`
-	Message          string     `gorm:"size:512" json:"message"`
-	OTPVerified      bool       `json:"otpVerified"`
+	ID               uint   `gorm:"primarykey" json:"id"`
+	TaskNo           string `gorm:"uniqueIndex;size:40;not null" json:"taskNo"`
+	ServerID         uint   `gorm:"index" json:"serverId"`
+	ServerName       string `gorm:"size:64" json:"serverName"`
+	DirectoryID      uint   `json:"directoryId"`
+	TargetPath       string `gorm:"size:512" json:"targetPath"`
+	PackageID        uint   `json:"packageId"`
+	PackageName      string `gorm:"size:255" json:"packageName"`
+	PreScriptID      *uint  `json:"preScriptId"`
+	PreScriptName    string `gorm:"size:64" json:"preScriptName"`
+	PreScriptVersion int    `json:"preScriptVersion"`
+	ScriptID         *uint  `json:"scriptId"`
+	ScriptName       string `gorm:"size:64" json:"scriptName"`
+	ScriptVersion    int    `json:"scriptVersion"`
+	ProjectID        uint   `gorm:"index" json:"projectId"`       // 归属工作项目；0 表示部署向导发起
+	BatchNo          string `gorm:"size:40;index" json:"batchNo"` // 项目发布批次号：同批次 = 一次历史记录
+	Kind             string `gorm:"size:16;default:deploy" json:"kind"`
+	ProjectVersion   string `gorm:"size:24" json:"projectVersion"` // 该批次对应的项目版本
+	Remark           string `gorm:"size:255" json:"remark"`        // 如：回滚自 vX.Y.Z
+	OperatorID       uint   `json:"operatorId"`
+	Operator         string `gorm:"size:64" json:"operator"`
+	Status           string `gorm:"size:24;index" json:"status"`
+	Stage            string `gorm:"size:64" json:"stage"`
+	Progress         int    `json:"progress"`
+	Message          string `gorm:"size:512" json:"message"`
+	OTPVerified      bool   `json:"otpVerified"`
 	// Manifest zip 发布的文件级差异清单 JSON（结构见 deploy.Manifest），非 zip 发布为空。
-	Manifest    string     `gorm:"type:text" json:"manifest"`
-	StartedAt   *time.Time `json:"startedAt"`
-	FinishedAt  *time.Time `json:"finishedAt"`
-	CreatedAt   time.Time  `json:"createdAt"`
+	Manifest   string     `gorm:"type:text" json:"manifest"`
+	StartedAt  *time.Time `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt"`
+	CreatedAt  time.Time  `json:"createdAt"`
 }
 
 // TaskScript 任务受理时的脚本快照：执行与展示均以快照为准，

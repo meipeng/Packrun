@@ -353,6 +353,16 @@ func (a *App) probeServer(c *gin.Context) {
 	})
 }
 
+// listLocalSSHKeys 扫描中控机 packrund 运行账号的 ~/.ssh，供新增服务器时自动填入凭据引用。
+func (a *App) listLocalSSHKeys(c *gin.Context) {
+	res, err := deploy.ScanLocalSSHKeys()
+	if err != nil {
+		badRequest(c, "扫描中控机 ~/.ssh 失败："+err.Error())
+		return
+	}
+	ok(c, res)
+}
+
 // probeServerHostKey 采集目标机当前主机指纹（不改变登记状态）。
 func (a *App) probeServerHostKey(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))

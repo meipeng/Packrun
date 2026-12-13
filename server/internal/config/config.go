@@ -28,8 +28,22 @@ type Config struct {
 	Security  SecurityConfig  `yaml:"security"`
 	Storage   StorageConfig   `yaml:"storage"`
 	Deploy    DeployConfig    `yaml:"deploy"`
+	Remote    RemoteConfig    `yaml:"remote"`
 	Alert     AlertConfig     `yaml:"alert"`
 	Bootstrap BootstrapConfig `yaml:"bootstrap"`
+}
+
+// RemoteConfig 浏览器 SSH 终端与 SFTP 文件管理的开关与限额。
+// 这些能力仅 SSH 部署模式可用，local 沙箱模式下接口直接返回不可用。
+type RemoteConfig struct {
+	// TerminalEnabled 是否开放浏览器 SSH 终端。
+	TerminalEnabled bool `yaml:"terminal_enabled"`
+	// IdleTimeoutSeconds 终端空闲断开时间；无输入输出超过该时长即关闭会话，防泄漏僵尸连接。
+	IdleTimeoutSeconds int `yaml:"idle_timeout_seconds"`
+	// MaxSessionsPerUser 单用户同时打开的终端会话上限。
+	MaxSessionsPerUser int `yaml:"max_sessions_per_user"`
+	// UploadMaxMB SFTP 单文件上传上限（MB）。
+	UploadMaxMB int `yaml:"upload_max_mb"`
 }
 
 // AlertConfig 外部告警推送。webhook_url 为空时只写服务日志，不推送。
@@ -107,7 +121,8 @@ type BootstrapConfig struct {
 func defaults() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Addr:           "0.0.0.0:9000",
+			// debug 默认只绑定回环：默认口令与默认密钥只适合本机调试。
+			Addr:           "127.0.0.1:9000",
 			Mode:           "debug",
 			BasePath:       "/packrun",
 			AllowedOrigins: []string{"http://localhost:5173"},
@@ -143,6 +158,12 @@ func defaults() *Config {
 			MaxPendingPerUser:  10,
 			MetricsIntervalSec: 300,
 			AutoTrustHostKey:   true,
+		},
+		Remote: RemoteConfig{
+			TerminalEnabled:    true,
+			IdleTimeoutSeconds: 600,
+			MaxSessionsPerUser: 5,
+			UploadMaxMB:        200,
 		},
 		Alert: AlertConfig{
 			Format:           "wecom",
@@ -193,6 +214,26 @@ func (c *Config) Validate() error {
 	// deploy.metrics_interval_seconds 为 0 表示关闭后台采集，负数视为非法。
 	if c.Deploy.MetricsIntervalSec < 0 {
 		return fmt.Errorf("deploy.metrics_interval_seconds 不能为负数：%d（0 表示关闭后台采集）", c.Deploy.MetricsIntervalSec)
+	}
+
+	// remote 段：终端空闲超时必须大于 0（否则无法防泄漏），会话与上传上限不允许为负。
+	if c.Remote.IdleTimeoutSeconds < 0 {
+		return fmt.Errorf("remote.idle_timeout_seconds 不能为负数：%d", c.Remote.IdleTimeoutSeconds)
+	}
+	if c.Remote.IdleTimeoutSeconds == 0 {
+		c.Remote.IdleTimeoutSeconds = 600
+	}
+	if c.Remote.MaxSessionsPerUser < 0 {
+		return fmt.Errorf("remote.max_sessions_per_user 不能为负数：%d", c.Remote.MaxSessionsPerUser)
+	}
+	if c.Remote.MaxSessionsPerUser == 0 {
+		c.Remote.MaxSessionsPerUser = 5
+	}
+	if c.Remote.UploadMaxMB < 0 {
+		return fmt.Errorf("remote.upload_max_mb 不能为负数：%d", c.Remote.UploadMaxMB)
+	}
+	if c.Remote.UploadMaxMB == 0 {
+		c.Remote.UploadMaxMB = 200
 	}
 
 	switch c.Alert.Format {
@@ -251,6 +292,10 @@ func (c *Config) Validate() error {
 	}
 
 	if c.Server.Mode == "debug" {
+		// 默认口令与默认密钥只适合本机调试，禁止对外监听。
+		if err := requireLoopbackAddr(c.Server.Addr); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -301,6 +346,24 @@ func (c *Config) UsableCredentialKey() (string, error) {
 func isHTTPURL(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	return strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://")
+}
+
+// requireLoopbackAddr 校验监听地址只绑定本机回环（localhost / 127.0.0.0/8 / ::1）。
+func requireLoopbackAddr(addr string) error {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("server.addr 格式非法：%q", addr)
+	}
+	if host == "" {
+		return fmt.Errorf("debug 模式禁止监听所有网卡（%q），请改为 127.0.0.1:9000，或以非 debug 模式启动", addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("debug 模式 server.addr 必须绑定回环地址（如 127.0.0.1:9000），当前为 %q；确需对外监听请以非 debug 模式启动", addr)
+	}
+	return nil
 }
 
 // normalizeBasePath 将部署子路径规范化为 /foo 形式（根路径为 /）。

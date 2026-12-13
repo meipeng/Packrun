@@ -18,6 +18,10 @@ http.interceptors.request.use((config) => {
 
 http.interceptors.response.use(
   (res) => {
+    // blob 响应（如 SFTP 文件下载）没有 {code,data} 包装，原样返回二进制
+    if (res.config?.responseType === 'blob') {
+      return res.data
+    }
     const body = res.data
     if (body && typeof body.code === 'number' && body.code !== 0) {
       return Promise.reject(Object.assign(new Error(body.message), { code: body.code }))

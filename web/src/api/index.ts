@@ -1,4 +1,6 @@
+import { createSHA256 } from 'hash-wasm'
 import http from './http'
+import { appBasePath } from '@/utils/base'
 
 export interface User {
   id: number
@@ -68,6 +70,22 @@ export interface HostKeyInfo {
   matched: boolean
 }
 
+/** 中控机 ~/.ssh 中的私钥候选（仅元数据，不含私钥内容） */
+export interface LocalSSHKey {
+  ref: string
+  path: string
+  keyType: string
+  fingerprint: string
+  usable: boolean
+  reason?: string
+}
+
+/** 中控机私钥扫描结果 */
+export interface LocalSSHKeyScan {
+  dir: string
+  keys: LocalSSHKey[]
+}
+
 /** 手动检测结果：指标快照 + 凭据自检 */
 export interface ProbeResult {
   status: string
@@ -109,6 +127,8 @@ export interface Package {
   kind: string
   size: number
   sha256: string
+  /** 归属工作项目；0 表示部署向导上传 */
+  projectId: number
   createdAt: string
 }
 
@@ -264,6 +284,8 @@ export interface Project {
   code: string
   description: string
   ownerId: number
+  /** 上级项目 ID，空表示顶层；仅用于工作台树形分组 */
+  parentId?: number | null
   scriptId?: number
   scriptName?: string
   version: string
@@ -331,6 +353,7 @@ export const authApi = {
 
 export const serverApi = {
   list: () => get<Server[]>('/servers'),
+  get: (id: number) => get<Server>(`/servers/${id}`),
   create: (data: Partial<Server>) => post<Server>('/servers', data),
   update: (id: number, data: Partial<Server>) => put<Server>(`/servers/${id}`, data),
   remove: (id: number) => del<{ deleted: boolean }>(`/servers/${id}`),
@@ -341,6 +364,8 @@ export const serverApi = {
   probeHostKey: (id: number) => post<HostKeyInfo>(`/servers/${id}/hostkey/probe`),
   /** 清除已登记的主机指纹，下次连接重新自动信任（服务器重建场景） */
   clearHostKey: (id: number) => del<{ cleared: boolean }>(`/servers/${id}/hostkey`),
+  /** 扫描中控机 packrund 运行账号的 ~/.ssh，返回可用私钥引用 */
+  scanLocalSSHKeys: () => get<LocalSSHKeyScan>('/local-ssh-keys'),
 }
 
 export const directoryApi = {
@@ -358,9 +383,29 @@ export const scriptApi = {
 }
 
 /** 单包上限，与后端 maxPackageSize、Nginx client_max_body_size 保持一致 */
-export const MAX_PACKAGE_BYTES = 200 * 1024 * 1024
+export const MAX_PACKAGE_BYTES = 512 * 1024 * 1024
 
-/** 生成本次上传的幂等令牌：同一文件的自动重试携带同一令牌，服务端命中后直接返回原记录 */
+/** 分片上传会话：received 是服务端已完成的分片下标，可用于断点续传 */
+export interface UploadSession {
+  uploadId: string
+  chunkSize: number
+  totalChunks: number
+  received: number[] | null
+  completed?: boolean
+  package?: Package
+}
+
+interface QuickUploadResult {
+  hit: boolean
+  package?: Package
+}
+
+/** 哈希阶段占进度条的比例；剩余进度留给分片上传 */
+const HASH_PROGRESS_SPAN = 5
+const UPLOAD_TIMEOUT = 15 * 60 * 1000
+const CHUNK_ATTEMPTS = 2
+
+/** 生成本次上传的幂等令牌：同一文件的自动重试携带同一令牌，服务端按令牌恢复会话或返回原记录 */
 function newUploadToken(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID()
@@ -368,44 +413,159 @@ function newUploadToken(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
 }
 
-function uploadOnce(file: File, token: string, onProgress?: (pct: number) => void) {
-  const form = new FormData()
-  form.append('file', file)
-  return post<Package>('/packages', form, {
-    headers: { 'Content-Type': 'multipart/form-data', 'X-Upload-Token': token },
-    // 全局 60s 超时会在上传大包（上限 200MB）中途中断请求，上传单独放宽到 15 分钟。
-    timeout: 15 * 60 * 1000,
-    onUploadProgress: (e: ProgressEvent) => {
-      if (onProgress && e.total) {
-        onProgress(Math.round((e.loaded / e.total) * 100))
-      }
-    },
-  })
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 流式计算 SHA-256：按 4MB 切片喂给 WASM，避免把 512MB 包一次性读入内存 */
+async function sha256File(file: File, onProgress?: (pct: number) => void): Promise<string> {
+  const hasher = await createSHA256()
+  hasher.init()
+  const step = 4 << 20
+  for (let offset = 0; offset < file.size; offset += step) {
+    const end = Math.min(offset + step, file.size)
+    hasher.update(new Uint8Array(await file.slice(offset, end).arrayBuffer()))
+    onProgress?.(Math.round((end / file.size) * 100))
+  }
+  return hasher.digest('hex')
+}
+
+function chunkLength(file: File, chunkSize: number, index: number): number {
+  return Math.min(chunkSize, file.size - index * chunkSize)
+}
+
+async function uploadChunkWithRetry(
+  uploadId: string,
+  index: number,
+  blob: Blob,
+  onProgress: (loaded: number) => void,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await http.put(`/packages/uploads/${uploadId}/chunks/${index}`, blob, {
+        headers: { 'Content-Type': 'application/octet-stream' },
+        timeout: UPLOAD_TIMEOUT,
+        onUploadProgress: (e) => {
+          if (e.total) onProgress(e.loaded)
+        },
+      })
+      return
+    } catch (e: any) {
+      if (attempt >= CHUNK_ATTEMPTS || !e?.retryable) throw e
+      await sleep(600 * (attempt + 1))
+    }
+  }
+}
+
+/** 初始化会话 -> 续传缺失分片 -> 合并校验；同一令牌重试会从服务端返回的 received 继续 */
+async function uploadChunked(
+  file: File,
+  sha256: string,
+  token: string,
+  projectId: number | undefined,
+  onProgress?: (pct: number) => void,
+  onSession?: (uploadId: string) => void,
+): Promise<Package> {
+  const session = await post<UploadSession>(
+    '/packages/uploads',
+    { name: file.name, size: file.size, sha256: sha256 || undefined, projectId },
+    { headers: { 'X-Upload-Token': token }, timeout: 60 * 1000 },
+  )
+  onSession?.(session.uploadId)
+  if (session.completed && session.package) {
+    onProgress?.(100)
+    return session.package
+  }
+
+  const received = new Set(session.received || [])
+  const report = (uploaded: number) => {
+    onProgress?.(HASH_PROGRESS_SPAN + Math.round((uploaded / file.size) * (100 - HASH_PROGRESS_SPAN)))
+  }
+  let uploadedBytes = 0
+  for (let index = 0; index < session.totalChunks; index++) {
+    if (received.has(index)) uploadedBytes += chunkLength(file, session.chunkSize, index)
+  }
+  report(uploadedBytes)
+
+  for (let index = 0; index < session.totalChunks; index++) {
+    if (received.has(index)) continue
+    const length = chunkLength(file, session.chunkSize, index)
+    const start = index * session.chunkSize
+    await uploadChunkWithRetry(session.uploadId, index, file.slice(start, start + length), (loaded) => {
+      report(uploadedBytes + Math.min(loaded, length))
+    })
+    uploadedBytes += length
+    report(uploadedBytes)
+  }
+
+  return post<Package>(
+    `/packages/uploads/${session.uploadId}/complete`,
+    { sha256: sha256 || undefined },
+    { headers: { 'X-Upload-Token': token }, timeout: UPLOAD_TIMEOUT },
+  )
 }
 
 export const packageApi = {
-  list: () => get<Package[]>('/packages'),
+  /** projectId 为空时返回全量；工作台传当前项目，部署向导传 0 只看向导上传 */
+  list: (projectId?: number) => get<Package[]>('/packages', projectId === undefined ? undefined : { projectId }),
   remove: (id: number) => del<{ deleted: boolean }>(`/packages/${id}`),
   /**
-   * 上传安装包。网络中断、超时、网关错误自动重试一次（大包走公网/隧道时很常见）。
-   * 服务端采用「临时文件 + fsync + 原子改名」，失败不会留下半截包文件；
-   * 重试携带同一幂等令牌，服务端命中后直接返回已登记的记录，不会产生重复条目。
+   * 上传安装包：客户端先流式计算 SHA256，命中已有文件时秒传；
+   * 未命中则按 8MB 分片上传，网络中断后重新初始化会从已完成分片继续。
+   * 重试携带同一幂等令牌，服务端不会重复登记，也不会留下半截包文件。
    */
   upload: async (
     file: File,
     onProgress?: (pct: number) => void,
-    options?: { retries?: number; onRetry?: (attempt: number) => void },
+    options?: { projectId?: number; retries?: number; onRetry?: (attempt: number) => void },
   ): Promise<Package> => {
-    const retries = options?.retries ?? 1
+    const retries = options?.retries ?? 2
     const token = newUploadToken()
+
+    let sha256 = ''
+    try {
+      sha256 = await sha256File(file, (pct) =>
+        onProgress?.(Math.round((pct / 100) * HASH_PROGRESS_SPAN)),
+      )
+    } catch {
+      // 浏览器不支持 WASM 时降级为纯分片上传，由服务端在合并时计算摘要。
+      sha256 = ''
+    }
+
+    if (sha256) {
+      try {
+        const quick = await post<QuickUploadResult>(
+          '/packages/quick',
+          { name: file.name, size: file.size, sha256, projectId: options?.projectId },
+          { headers: { 'X-Upload-Token': token }, timeout: 60 * 1000 },
+        )
+        if (quick?.hit && quick.package) {
+          onProgress?.(100)
+          return quick.package
+        }
+      } catch {
+        // 秒传探测失败不阻塞正常上传
+      }
+    }
+
+    let uploadId = ''
     for (let attempt = 0; ; attempt++) {
       try {
-        return await uploadOnce(file, token, onProgress)
+        return await uploadChunked(file, sha256, token, options?.projectId, onProgress, (id) => (uploadId = id))
       } catch (e: any) {
-        if (attempt >= retries || !e?.retryable) throw e
+        const sessionLost = e?.status === 404 || e?.status === 409
+        if (attempt >= retries || (!e?.retryable && !sessionLost)) {
+          if (uploadId) {
+            void post(
+              `/packages/uploads/${uploadId}/abort`,
+              {},
+              { headers: { 'X-Upload-Token': token }, timeout: 10 * 1000 },
+            ).catch(() => undefined)
+          }
+          throw e
+        }
         options?.onRetry?.(attempt + 1)
-        onProgress?.(0)
-        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)))
+        await sleep(800 * (attempt + 1))
       }
     }
   },
@@ -443,13 +603,15 @@ export const userApi = {
 export const projectApi = {
   list: () => get<Project[]>('/projects'),
   get: (id: number) => get<Project>(`/projects/${id}`),
-  create: (data: { name: string; code: string; description?: string; scriptId?: number }) => post<Project>('/projects', data),
+  create: (data: { name: string; description?: string; scriptId?: number; parentId?: number }) => post<Project>('/projects', data),
   update: (
     id: number,
     data: {
       name?: string
       description?: string
       scriptId?: number
+      /** 0 表示移动到顶层 */
+      parentId?: number
       directoryIds?: number[]
       memberIds?: number[]
       policy?: {
@@ -469,4 +631,64 @@ export const projectApi = {
 
 export const overviewApi = {
   get: () => get<Overview>('/overview'),
+}
+
+// ---------- 浏览器终端与 SFTP 文件管理 ----------
+
+/** SFTP 目录列表条目 */
+export interface FileEntry {
+  name: string
+  size: number
+  mode: string
+  modTime: string
+  isDir: boolean
+}
+
+/** 浏览器终端 WS 地址（token 走 query，浏览器 WS 无法自定义 Authorization 头） */
+export function terminalWSUrl(serverId: number, otp?: string): string {
+  const base = appBasePath()
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws'
+  const token = localStorage.getItem('packrun_token') || ''
+  const params = new URLSearchParams({ token })
+  if (otp) params.set('otp', otp)
+  return `${proto}://${location.host}${base}api/v1/servers/${serverId}/terminal/ws?${params.toString()}`
+}
+
+export const filesApi = {
+  list: (serverId: number, path: string) =>
+    get<{ path: string; entries: FileEntry[] }>(`/servers/${serverId}/files`, { path }),
+  /** blob 下载：axios 携带 Authorization，响应为二进制流 */
+  download: async (serverId: number, path: string): Promise<Blob> => {
+    const res = await http.get(`/servers/${serverId}/files/download`, {
+      params: { path },
+      responseType: 'blob',
+      timeout: 10 * 60 * 1000,
+    })
+    return res as unknown as Blob
+  },
+  /** 上传：path 为目标文件的完整绝对路径；onProgress 上报已发送字节 */
+  upload: (
+    serverId: number,
+    path: string,
+    file: File,
+    options?: { otp?: string; onProgress?: (loaded: number) => void },
+  ) => {
+    const form = new FormData()
+    form.append('path', path)
+    if (options?.otp) form.append('otp', options.otp)
+    form.append('file', file)
+    return http.post(`/servers/${serverId}/files/upload`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 15 * 60 * 1000,
+      onUploadProgress: (e) => {
+        if (e.total) options?.onProgress?.(e.loaded)
+      },
+    }) as unknown as Promise<{ path: string; size: number }>
+  },
+  mkdir: (serverId: number, path: string, otp?: string) =>
+    post<{ path: string }>(`/servers/${serverId}/files/mkdir`, { path, otp }),
+  rename: (serverId: number, from: string, to: string, otp?: string) =>
+    post<{ path: string }>(`/servers/${serverId}/files/rename`, { from, to, otp }),
+  remove: (serverId: number, path: string, recursive: boolean, otp?: string) =>
+    post<{ deleted: boolean }>(`/servers/${serverId}/files/delete`, { path, recursive, otp }),
 }

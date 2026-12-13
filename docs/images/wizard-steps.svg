@@ -20,7 +20,7 @@
     <circle cx="466" cy="148" r="19" fill="#059669"/>
     <text x="466" y="155" text-anchor="middle" font-size="19" font-weight="700" fill="#ffffff">2</text>
     <text x="496" y="155" font-size="21" font-weight="700" fill="#065f46">上传安装包</text>
-    <text x="456" y="194" font-size="16" fill="#047857">· 拖入 zip / jar（单包 ≤ 200MB）</text>
+    <text x="456" y="194" font-size="16" fill="#047857">· 拖入 zip / jar（单包 ≤ 512MB）</text>
     <text x="456" y="222" font-size="16" fill="#047857">· 自动算 SHA256 并登记</text>
     <text x="456" y="250" font-size="15" fill="#059669">目标机二次校验，防止传损坏</text>
     <rect x="456" y="265" width="288" height="1" fill="#a7f3d0"/>

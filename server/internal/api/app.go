@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ type App struct {
 	Cfg      *config.Config
 	DB       *gorm.DB
 	Deployer deploy.Deployer
+	// SSH 仅在 deploy.mode=ssh 时由 NewApp 填充；local 沙箱模式下为 nil，
+	// 终端与 SFTP 文件接口据此返回「仅 SSH 模式可用」。
+	SSH      *deploy.SSHDeployer
 	Sessions *sessionRegistry // 用于任务取消
 	Sem      chan struct{}    // 全局并发闸门
 
@@ -40,13 +44,21 @@ type App struct {
 
 	// uploadTokens 上传幂等登记：响应丢失后的重试直接返回原记录，不再登记重复包。
 	uploadTokens *uploadTokenRegistry
+	// uploadSessionMu 串行化分片上传会话的元数据读写与完成合并，避免并发分片互相覆盖。
+	uploadSessionMu sync.Mutex
+
+	// termSessions 浏览器终端会话计数：按用户限制并发会话数。
+	termSessions terminalSessions
+
+	// sftpDial 仅测试注入：替换 DialSSH+sftp.NewClient 拨号链路（nil 时走真实链路）。
+	sftpDial sftpDialOverride
 }
 
 func NewApp(cfg *config.Config, db *gorm.DB, d deploy.Deployer) *App {
 	if cfg.Deploy.MaxConcurrent <= 0 {
 		cfg.Deploy.MaxConcurrent = 3
 	}
-	return &App{
+	app := &App{
 		Cfg:      cfg,
 		DB:       db,
 		Deployer: d,
@@ -60,6 +72,10 @@ func NewApp(cfg *config.Config, db *gorm.DB, d deploy.Deployer) *App {
 
 		uploadTokens: newUploadTokenRegistry(),
 	}
+	if ssh, ok := d.(*deploy.SSHDeployer); ok {
+		app.SSH = ssh
+	}
+	return app
 }
 
 // parseTrustedProxies 将配置中的 CIDR 或单个 IP 转为网段，非法项忽略。
@@ -129,6 +145,41 @@ func effectiveTokenVersion(v int) int {
 	return v
 }
 
+// authenticateToken 令牌校验核心：ParseToken → 用户存在 → TokenVersion 一致 → active。
+// authRequired 与 WebSocket 终端（query 传 token）共用同一套语义，
+// 改密/禁用后旧令牌即时失效的行为保持一致。
+func (a *App) authenticateToken(token string) (*model.User, error) {
+	claims, err := auth.ParseToken(a.Cfg.Auth.JWTSecret, token)
+	if err != nil {
+		return nil, errTokenInvalid("登录已失效，请重新登录")
+	}
+
+	var user model.User
+	if err := a.DB.First(&user, claims.UserID).Error; err != nil {
+		return nil, errTokenInvalid("用户不存在")
+	}
+	expectedVersion := effectiveTokenVersion(user.TokenVersion)
+	if claims.TokenVersion != expectedVersion {
+		return nil, errTokenInvalid("登录已失效，请重新登录")
+	}
+	if user.Status != "active" {
+		return nil, errForbidden("账号已被禁用")
+	}
+	return &user, nil
+}
+
+// errTokenInvalid / errForbidden 构造带业务码的认证错误，供 WS 握手拒绝时映射响应。
+type authError struct {
+	status int
+	code   int
+	msg    string
+}
+
+func (e *authError) Error() string { return e.msg }
+
+func errTokenInvalid(msg string) error { return &authError{status: 401, code: CodeTokenInvalid, msg: msg} }
+func errForbidden(msg string) error    { return &authError{status: 403, code: CodeForbidden, msg: msg} }
+
 // authRequired 校验 Bearer 令牌并加载当前用户。
 func (a *App) authRequired() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -137,27 +188,17 @@ func (a *App) authRequired() gin.HandlerFunc {
 			fail(c, 401, CodeAuthFailed, "未登录")
 			return
 		}
-		claims, err := auth.ParseToken(a.Cfg.Auth.JWTSecret, strings.TrimPrefix(header, "Bearer "))
+		user, err := a.authenticateToken(strings.TrimPrefix(header, "Bearer "))
 		if err != nil {
+			var ae *authError
+			if errors.As(err, &ae) {
+				fail(c, ae.status, ae.code, ae.msg)
+				return
+			}
 			fail(c, 401, CodeTokenInvalid, "登录已失效，请重新登录")
 			return
 		}
-
-		var user model.User
-		if err := a.DB.First(&user, claims.UserID).Error; err != nil {
-			fail(c, 401, CodeTokenInvalid, "用户不存在")
-			return
-		}
-		expectedVersion := effectiveTokenVersion(user.TokenVersion)
-		if claims.TokenVersion != expectedVersion {
-			fail(c, 401, CodeTokenInvalid, "登录已失效，请重新登录")
-			return
-		}
-		if user.Status != "active" {
-			fail(c, 403, CodeForbidden, "账号已被禁用")
-			return
-		}
-		c.Set(ctxUserKey, &user)
+		c.Set(ctxUserKey, user)
 		c.Next()
 	}
 }

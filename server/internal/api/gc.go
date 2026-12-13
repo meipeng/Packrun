@@ -108,12 +108,26 @@ func applyPackageGC(db *gorm.DB, packageDir string, decisions []gcDecision) (rem
 		if d.Keep {
 			continue
 		}
+		fileFreed := false
 		if d.Pkg.StorageKey != "" {
-			path := filepath.Join(packageDir, d.Pkg.StorageKey)
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				log.Printf("[gc] 删除包文件失败 id=%d key=%s: %v", d.Pkg.ID, d.Pkg.StorageKey, err)
+			// 秒传共享文件：仍有其它包记录引用时只回收记录，文件留给最后一条记录删除。
+			var refs int64
+			if err := db.Model(&model.Package{}).
+				Where("storage_key = ? AND id <> ?", d.Pkg.StorageKey, d.Pkg.ID).
+				Count(&refs).Error; err != nil {
+				log.Printf("[gc] 检查包文件引用失败 id=%d key=%s: %v", d.Pkg.ID, d.Pkg.StorageKey, err)
 				failed++
 				continue
+			}
+			if refs == 0 {
+				path := filepath.Join(packageDir, d.Pkg.StorageKey)
+				removeErr := os.Remove(path)
+				if removeErr != nil && !os.IsNotExist(removeErr) {
+					log.Printf("[gc] 删除包文件失败 id=%d key=%s: %v", d.Pkg.ID, d.Pkg.StorageKey, removeErr)
+					failed++
+					continue
+				}
+				fileFreed = removeErr == nil
 			}
 		}
 		if err := db.Delete(&model.Package{}, d.Pkg.ID).Error; err != nil {
@@ -122,7 +136,9 @@ func applyPackageGC(db *gorm.DB, packageDir string, decisions []gcDecision) (rem
 			continue
 		}
 		removed++
-		freedBytes += d.Pkg.Size
+		if fileFreed {
+			freedBytes += d.Pkg.Size
+		}
 	}
 	return removed, freedBytes, failed
 }
@@ -240,6 +256,9 @@ func maintenanceOnce(app *App, withGC bool) {
 	if n := sweepStaleUploads(app.Cfg.Storage.PackageDir, time.Hour); n > 0 {
 		log.Printf("[packages] 已清理 %d 个残留的上传临时文件", n)
 	}
+	if n := sweepStaleUploadSessions(app.Cfg.Storage.PackageDir, uploadSessionTTL); n > 0 {
+		log.Printf("[packages] 已清理 %d 个过期的分片上传会话", n)
+	}
 	if n := purgeTaskStepOutputs(app, app.Cfg.Storage.TaskLogRetentionDays); n > 0 {
 		log.Printf("[tasks] 已清空 %d 条超过 %d 天的步骤日志正文", n, app.Cfg.Storage.TaskLogRetentionDays)
 	}
@@ -249,7 +268,7 @@ func maintenanceOnce(app *App, withGC bool) {
 	if n := purgeExpiredAuditLogs(app, app.Cfg.Storage.AuditRetentionDays); n > 0 {
 		log.Printf("[audit] 已删除 %d 条超过 %d 天的审计日志", n, app.Cfg.Storage.AuditRetentionDays)
 	}
-	if n := purgeAlertDedup(app, 7 * 24 * time.Hour); n > 0 {
+	if n := purgeAlertDedup(app, 7*24*time.Hour); n > 0 {
 		log.Printf("[alert] 已清理 %d 条过期的告警去重记录", n)
 	}
 }

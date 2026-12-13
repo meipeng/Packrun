@@ -2,8 +2,17 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus, Refresh } from '@element-plus/icons-vue'
-import { directoryApi, serverApi, type Directory, type HostKeyInfo, type Server, type ServerMetric } from '@/api'
+import {
+  directoryApi,
+  serverApi,
+  type Directory,
+  type HostKeyInfo,
+  type LocalSSHKey,
+  type Server,
+  type ServerMetric,
+} from '@/api'
 import MetricRing from '@/components/MetricRing.vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import {
   envMeta,
@@ -18,6 +27,8 @@ import {
   usageLevel,
 } from '@/utils/status'
 
+const route = useRoute()
+const router = useRouter()
 const auth = useAuthStore()
 const list = ref<Server[]>([])
 const loading = ref(false)
@@ -119,6 +130,16 @@ const emptyServer = () => ({
 
 const dialog = reactive({ visible: false, saving: false, form: emptyServer() })
 
+// ---------- 中控机本机私钥检测 ----------
+
+const keyScan = reactive({
+  loading: false,
+  dir: '',
+  candidates: [] as LocalSSHKey[],
+})
+const usableKeys = computed(() => keyScan.candidates.filter((k) => k.usable))
+const encryptedKeys = computed(() => keyScan.candidates.filter((k) => !k.usable))
+
 const drawer = reactive({
   visible: false,
   server: null as Server | null,
@@ -166,8 +187,15 @@ onBeforeUnmount(() => {
   if (refreshTimer) clearInterval(refreshTimer)
 })
 
+function resetKeyScan() {
+  keyScan.loading = false
+  keyScan.dir = ''
+  keyScan.candidates = []
+}
+
 function openCreate() {
   dialog.form = emptyServer()
+  resetKeyScan()
   dialog.visible = true
 }
 
@@ -179,7 +207,39 @@ function openEdit(row: Server) {
     dialog.form.credentialRef = 'secret:内置凭据'
     dialog.form.credentialSecret = ''
   }
+  resetKeyScan()
   dialog.visible = true
+}
+
+/** 扫描中控机 ~/.ssh，自动填入可用的私钥引用 */
+async function scanLocalKeys() {
+  keyScan.loading = true
+  try {
+    const res = await serverApi.scanLocalSSHKeys()
+    keyScan.dir = res.dir
+    keyScan.candidates = res.keys
+    if (!usableKeys.value.length) {
+      if (encryptedKeys.value.length) {
+        ElMessage.warning(`未找到可用私钥：${encryptedKeys.value[0].reason || '私钥不可用'}`)
+      } else {
+        ElMessage.warning(`未在 ${res.dir} 找到可用私钥，请先在中控机该目录放置无 passphrase 的私钥`)
+      }
+      return
+    }
+    const best = usableKeys.value[0]
+    dialog.form.authType = 'key'
+    dialog.form.credSource = 'ref'
+    dialog.form.credentialRef = best.ref
+    ElMessage.success(
+      usableKeys.value.length > 1
+        ? `检测到 ${usableKeys.value.length} 个可用私钥，已默认选择 ${best.ref}`
+        : `已引用 ${best.ref}（${best.keyType}）`,
+    )
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    keyScan.loading = false
+  }
 }
 
 async function save() {
@@ -620,8 +680,33 @@ onMounted(() => load())
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="dialog.form.credSource === 'ref'" label="凭据引用">
-          <el-input v-model="dialog.form.credentialRef" placeholder="file:~/.ssh/id_ed25519 或 env:PROD_SSH_PASSWORD" />
-          <div class="form-tip">只填写引用，不填写明文；运行时由中控机解析（需中控机上存在该文件/环境变量）。</div>
+          <el-input v-model="dialog.form.credentialRef" placeholder="file:~/.ssh/id_ed25519 或 env:PROD_SSH_PASSWORD">
+            <template v-if="dialog.form.authType === 'key'" #append>
+              <el-button :loading="keyScan.loading" @click="scanLocalKeys">检测本机密钥</el-button>
+            </template>
+          </el-input>
+          <el-select
+            v-if="usableKeys.length > 1"
+            v-model="dialog.form.credentialRef"
+            placeholder="选择检测到的私钥"
+            style="width: 100%; margin-top: 8px"
+          >
+            <el-option
+              v-for="k in usableKeys"
+              :key="k.ref"
+              :value="k.ref"
+              :label="`${k.ref.replace('file:', '')} · ${k.keyType}`"
+            />
+          </el-select>
+          <div class="form-tip">
+            只填写引用，不填写明文；运行时由中控机解析（需中控机上存在该文件/环境变量）。
+            <template v-if="keyScan.dir">
+              <br />
+              已扫描 {{ keyScan.dir }}：检测到 {{ usableKeys.length }} 个可用私钥<template v-if="encryptedKeys.length"
+                >，{{ encryptedKeys.length }} 个因 passphrase 不可用</template
+              >。扫描对象是 packrund 所在中控机（容器部署时为容器内挂载的 home）。
+            </template>
+          </div>
         </el-form-item>
         <el-form-item v-else :label="dialog.form.authType === 'key' ? '私钥内容' : '登录密码'">
           <el-input

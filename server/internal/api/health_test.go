@@ -19,10 +19,13 @@ import (
 	"github.com/packrun/packrun/internal/model"
 )
 
-// doHealth 直接请求 /healthz 并解析报告。
-func doHealth(t *testing.T, h http.Handler) (int, healthReport) {
+// doHealth 请求鉴权后的完整健康报告接口并解析。
+func doHealth(t *testing.T, h http.Handler, token string) (int, healthReport) {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
 	var rep healthReport
@@ -33,11 +36,13 @@ func doHealth(t *testing.T, h http.Handler) (int, healthReport) {
 }
 
 func TestHealthzReportsAllChecks(t *testing.T) {
-	app, router, _ := newSecurityTestEnv(t)
+	app, router, db := newSecurityTestEnv(t)
+	admin := mustCreateRoleUser(t, db, "health-admin", model.RoleAdmin, "*", "active")
+	token := mustToken(t, app, admin)
 	// 数据库目录用临时目录，避免测试环境缺省路径不存在导致检查失败。
 	app.Cfg.Storage.DBPath = filepath.Join(t.TempDir(), "packrun.db")
 
-	code, rep := doHealth(t, router)
+	code, rep := doHealth(t, router, token)
 	if code != http.StatusOK || rep.Status != "ok" {
 		t.Fatalf("健康检查应为 ok，实际 %d / %s（%+v）", code, rep.Status, rep.Checks)
 	}
@@ -58,8 +63,17 @@ func TestHealthzReportsAllChecks(t *testing.T) {
 	}
 }
 
+func TestHealthDetailRequiresAuth(t *testing.T) {
+	_, router, _ := newSecurityTestEnv(t)
+	if code, _ := doHealth(t, router, ""); code != http.StatusUnauthorized {
+		t.Fatalf("未登录访问健康详情应 401，实际 %d", code)
+	}
+}
+
 func TestHealthzDegradedWhenPackageDirNotWritable(t *testing.T) {
-	app, router, _ := newSecurityTestEnv(t)
+	app, router, db := newSecurityTestEnv(t)
+	admin := mustCreateRoleUser(t, db, "health-admin", model.RoleAdmin, "*", "active")
+	token := mustToken(t, app, admin)
 	app.Cfg.Storage.DBPath = filepath.Join(t.TempDir(), "packrun.db")
 	dir := t.TempDir()
 	app.Cfg.Storage.PackageDir = dir
@@ -69,7 +83,7 @@ func TestHealthzDegradedWhenPackageDirNotWritable(t *testing.T) {
 	}
 	defer func() { _ = os.Chmod(dir, 0o700) }()
 
-	code, rep := doHealth(t, router)
+	code, rep := doHealth(t, router, token)
 	if code != http.StatusServiceUnavailable || rep.Status != "degraded" {
 		t.Fatalf("包目录不可写应 503，实际 %d / %s", code, rep.Status)
 	}
@@ -79,12 +93,14 @@ func TestHealthzDegradedWhenPackageDirNotWritable(t *testing.T) {
 }
 
 func TestHealthzWarnsOnLowDiskSpace(t *testing.T) {
-	app, router, _ := newSecurityTestEnv(t)
+	app, router, db := newSecurityTestEnv(t)
+	admin := mustCreateRoleUser(t, db, "health-admin", model.RoleAdmin, "*", "active")
+	token := mustToken(t, app, admin)
 	app.Cfg.Storage.DBPath = filepath.Join(t.TempDir(), "packrun.db")
 	// 阈值设成不可能达到的剩余空间，触发磁盘检查失败。
 	app.Cfg.Alert.DiskMinFreeMB = 1 << 30
 
-	code, rep := doHealth(t, router)
+	code, rep := doHealth(t, router, token)
 	if code != http.StatusServiceUnavailable || rep.Checks["disk"].Status != "fail" {
 		t.Fatalf("磁盘余量不足应 503，实际 %d / %+v", code, rep.Checks["disk"])
 	}
@@ -175,11 +191,13 @@ func TestOverviewCarriesHealthAndDropsTaskStats(t *testing.T) {
 }
 
 func TestHealthCachesWithinWindow(t *testing.T) {
-	app, router, _ := newSecurityTestEnv(t)
+	app, router, db := newSecurityTestEnv(t)
+	admin := mustCreateRoleUser(t, db, "health-admin", model.RoleAdmin, "*", "active")
+	token := mustToken(t, app, admin)
 	app.Cfg.Storage.DBPath = filepath.Join(t.TempDir(), "packrun.db")
 	app.healthCacheFor = time.Hour
 
-	if code, _ := doHealth(t, router); code != http.StatusOK {
+	if code, _ := doHealth(t, router, token); code != http.StatusOK {
 		t.Fatalf("首次检查应通过，实际 %d", code)
 	}
 	// 缓存窗口内即使目录变得不可写，也应复用上一次结果。
@@ -189,13 +207,13 @@ func TestHealthCachesWithinWindow(t *testing.T) {
 	}
 	defer func() { _ = os.Chmod(dir, 0o700) }()
 
-	if code, rep := doHealth(t, router); code != http.StatusOK || rep.Checks["packageDir"].Status != "ok" {
+	if code, rep := doHealth(t, router, token); code != http.StatusOK || rep.Checks["packageDir"].Status != "ok" {
 		t.Fatalf("缓存窗口内应复用结果，实际 %d / %+v", code, rep.Checks["packageDir"])
 	}
 
 	// 关闭缓存后应重新检查并返回 503。
 	app.healthCacheFor = 0
-	if code, rep := doHealth(t, router); code != http.StatusServiceUnavailable {
+	if code, rep := doHealth(t, router, token); code != http.StatusServiceUnavailable {
 		t.Fatalf("关闭缓存后应重新检查，实际 %d / %+v", code, rep.Checks["packageDir"])
 	}
 }

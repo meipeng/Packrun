@@ -65,7 +65,7 @@ const canNext = computed(() => {
 
 async function loadBase() {
   try {
-    const [s, sc, pk] = await Promise.all([serverApi.list(), scriptApi.list(), packageApi.list()])
+    const [s, sc, pk] = await Promise.all([serverApi.list(), scriptApi.list(), packageApi.list(0)])
     servers.value = s
     scripts.value = sc
     packages.value = pk
@@ -102,7 +102,7 @@ async function doUpload(options: any) {
     return
   }
   if (file.size > MAX_PACKAGE_BYTES) {
-    uploadError.value = '单包不得超过 200MB'
+    uploadError.value = '单包不得超过 512MB'
     ElMessage.error(uploadError.value)
     return
   }
@@ -111,6 +111,7 @@ async function doUpload(options: any) {
   uploadRetry.value = 0
   try {
     const pkg = await packageApi.upload(file, (pct) => (uploadPct.value = pct), {
+      projectId: 0,
       onRetry: (attempt) => (uploadRetry.value = attempt),
     })
     packages.value.unshift(pkg)
@@ -257,7 +258,7 @@ onMounted(loadBase)
           >
             <el-icon class="upload-icon"><UploadFilled /></el-icon>
             <div class="upload-text">拖拽 zip / jar 到此处，或点击选择文件</div>
-            <div class="upload-hint">单包上限 200MB；上传后自动计算 SHA256 并在目标机二次校验</div>
+            <div class="upload-hint">单包上限 512MB；支持断点续传，相同文件秒传；目标机二次校验 SHA256</div>
           </el-upload>
 
           <div v-if="uploading" class="upload-progress">
@@ -290,7 +291,7 @@ onMounted(loadBase)
           </el-alert>
 
           <div class="pkg-list" v-if="packages.length">
-            <div class="pkg-head">最近上传<span style="font-weight: 400; font-size: 11px; opacity: 0.65">（仅显示本人上传）</span></div>
+            <div class="pkg-head">最近上传<span style="font-weight: 400; font-size: 11px; opacity: 0.65">（仅显示部署向导上传）</span></div>
             <div
               v-for="p in packages.slice(0, 8)"
               :key="p.id"

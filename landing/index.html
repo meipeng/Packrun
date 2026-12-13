@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Packrun — 一次发布，全程回执</title>
+<meta name="description" content="Packrun 是自托管的部署中控台：选服务器、选目录、上传 zip / jar、绑定脚本、执行，并对每一次发布留下可追溯的回执。">
+<meta property="og:title" content="Packrun — 一次发布，全程回执">
+<meta property="og:description" content="中控机纳管多台业务服务器，浏览器里完成安装包的分发与执行，失败可查、可回滚、可审计。">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2308090b'/%3E%3Cpath d='M9 22V10h6.2a4.1 4.1 0 0 1 0 8.2H12.6V22H9Z' fill='%237bf1c2'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#07080a;
+    --bg-soft:#0b0d10;
+    --line:rgba(255,255,255,.09);
+    --line-strong:rgba(255,255,255,.16);
+    --text:#eef0f2;
+    --muted:#8d949c;
+    --dim:#5c636b;
+    --accent:#7bf1c2;
+    --accent-soft:rgba(123,241,194,.12);
+    --sans:"Inter","SF Pro Text",-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;
+    --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+    --pad:clamp(20px,5vw,72px);
+    --maxw:1240px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    background:var(--bg);
+    color:var(--text);
+    font-family:var(--sans);
+    font-size:16px;
+    line-height:1.65;
+    -webkit-font-smoothing:antialiased;
+    overflow-x:hidden;
+  }
+  ::selection{background:var(--accent);color:#04110c}
+  a{color:inherit;text-decoration:none}
+  .mono{font-family:var(--mono)}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding-left:var(--pad);padding-right:var(--pad)}
+
+  /* ---------- header ---------- */
+  .top{
+    position:fixed;inset:0 0 auto 0;z-index:50;
+    display:flex;align-items:center;justify-content:space-between;
+    height:64px;padding:0 var(--pad);
+    transition:background .35s ease,border-color .35s ease,backdrop-filter .35s ease;
+    border-bottom:1px solid transparent;
+  }
+  .top.scrolled{background:rgba(7,8,10,.78);backdrop-filter:blur(14px);border-bottom-color:var(--line)}
+  .brand{
+    display:flex;align-items:center;gap:10px;
+    font-family:var(--mono);font-weight:600;font-size:14px;letter-spacing:.32em;
+  }
+  .brand svg{display:block}
+  .nav{display:flex;align-items:center;gap:clamp(18px,3vw,40px)}
+  .nav a{
+    font-size:13px;color:var(--muted);letter-spacing:.06em;
+    position:relative;transition:color .25s ease;
+  }
+  .nav a::after{
+    content:"";position:absolute;left:0;bottom:-6px;height:1px;width:100%;
+    background:var(--accent);transform:scaleX(0);transform-origin:left;
+    transition:transform .3s ease;
+  }
+  .nav a:hover{color:var(--text)}
+  .nav a:hover::after{transform:scaleX(1)}
+  .nav .nav-cta{
+    color:var(--text);border:1px solid var(--line-strong);
+    padding:7px 16px;border-radius:999px;font-size:13px;
+    transition:border-color .25s ease,background .25s ease;
+  }
+  .nav .nav-cta::after{display:none}
+  .nav .nav-cta:hover{border-color:var(--accent);background:var(--accent-soft)}
+
+  /* ---------- hero ---------- */
+  .hero{
+    position:relative;
+    min-height:100svh;
+    display:flex;align-items:center;
+    padding:120px 0 72px;
+    overflow:hidden;
+  }
+  .hero::before{
+    content:"";position:absolute;pointer-events:none;
+    width:min(900px,90vw);height:min(900px,90vw);
+    right:-18vw;top:-22vw;border-radius:50%;
+    background:radial-gradient(circle,rgba(123,241,194,.10),transparent 62%);
+  }
+  .hero::after{
+    content:"";position:absolute;inset:auto 0 0 0;height:1px;background:var(--line);
+  }
+  .hero-inner{
+    position:relative;z-index:1;
+    display:grid;grid-template-columns:minmax(0,1.02fr) minmax(0,.98fr);
+    gap:clamp(40px,6vw,88px);align-items:center;width:100%;
+  }
+  .eyebrow{
+    font-family:var(--mono);font-size:11px;letter-spacing:.34em;
+    color:var(--accent);text-transform:uppercase;margin-bottom:26px;
+    display:flex;align-items:center;gap:12px;
+  }
+  .eyebrow::before{content:"";width:26px;height:1px;background:var(--accent);opacity:.7}
+  h1{
+    font-family:var(--mono);font-weight:700;
+    font-size:clamp(56px,9.2vw,116px);
+    line-height:.92;letter-spacing:.02em;
+    margin-bottom:28px;
+  }
+  .promise{
+    font-size:clamp(22px,2.6vw,31px);
+    font-weight:600;line-height:1.35;letter-spacing:.01em;
+    max-width:18em;margin-bottom:18px;
+  }
+  .promise em{font-style:normal;color:var(--accent)}
+  .lede{
+    color:var(--muted);font-size:clamp(15px,1.25vw,17px);
+    max-width:31em;margin-bottom:38px;
+  }
+  .actions{display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-bottom:34px}
+  .btn{
+    display:inline-flex;align-items:center;gap:10px;
+    padding:13px 26px;border-radius:999px;
+    font-size:14px;font-weight:600;letter-spacing:.02em;
+    transition:transform .25s ease,background .25s ease,border-color .25s ease,color .25s ease;
+  }
+  .btn-primary{background:var(--accent);color:#04110c}
+  .btn-primary:hover{transform:translateY(-2px);background:#96f7d2}
+  .btn-primary span{transition:transform .25s ease}
+  .btn-primary:hover span{transform:translateX(3px)}
+  .btn-ghost{border:1px solid var(--line-strong);color:var(--text)}
+  .btn-ghost:hover{border-color:var(--accent);color:var(--accent);transform:translateY(-2px)}
+  .hero-meta{
+    font-family:var(--mono);font-size:11.5px;letter-spacing:.08em;
+    color:var(--dim);display:flex;flex-wrap:wrap;gap:8px 20px;
+  }
+  .hero-meta span{display:flex;align-items:center;gap:8px}
+  .hero-meta span::before{content:"";width:4px;height:4px;border-radius:50%;background:var(--accent);opacity:.6}
+
+  /* ---------- console ---------- */
+  .console{
+    border:1px solid var(--line);
+    background:linear-gradient(180deg,rgba(18,21,25,.92),rgba(9,11,14,.96));
+    border-radius:14px;
+    box-shadow:0 40px 120px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.02) inset;
+    overflow:hidden;
+    font-family:var(--mono);font-size:12.5px;
+    position:relative;
+  }
+  .console::before{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:linear-gradient(115deg,rgba(255,255,255,.05),transparent 34%);
+  }
+  .console-bar{
+    display:flex;align-items:center;gap:7px;
+    padding:12px 16px;border-bottom:1px solid var(--line);
+  }
+  .console-bar .dot{width:8px;height:8px;border-radius:50%;background:#2a2f36}
+  .console-bar .dot:first-child{background:#3a4048}
+  .console-title{margin-left:8px;color:var(--dim);font-size:11.5px;letter-spacing:.04em}
+  .console-live{
+    margin-left:auto;display:flex;align-items:center;gap:6px;
+    color:var(--accent);font-size:10.5px;letter-spacing:.2em;
+  }
+  .console-live i{
+    width:6px;height:6px;border-radius:50%;background:var(--accent);
+    box-shadow:0 0 0 0 rgba(123,241,194,.5);
+    animation:pulse 2.2s ease-out infinite;
+  }
+  @keyframes pulse{
+    0%{box-shadow:0 0 0 0 rgba(123,241,194,.45)}
+    70%{box-shadow:0 0 0 8px rgba(123,241,194,0)}
+    100%{box-shadow:0 0 0 0 rgba(123,241,194,0)}
+  }
+  .console-body{padding:18px 20px 0}
+  .target{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:14px}
+  .target-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+  .mono-label{font-size:10px;letter-spacing:.26em;color:var(--dim)}
+  .pill{
+    font-size:10.5px;letter-spacing:.12em;padding:3px 9px;border-radius:999px;
+    color:var(--accent);border:1px solid rgba(123,241,194,.35);background:var(--accent-soft);
+  }
+  .target-name{font-size:16px;font-weight:600;letter-spacing:.03em;margin-bottom:4px}
+  .target-path{color:var(--muted);font-size:11.5px;margin-bottom:12px}
+  .meters{display:flex;gap:16px;color:var(--dim);font-size:10.5px;letter-spacing:.05em;flex-wrap:wrap}
+  .meters b{color:var(--muted);font-weight:500}
+  .log{list-style:none;display:flex;flex-direction:column;gap:9px;min-height:196px}
+  .log li{
+    display:flex;gap:14px;color:var(--muted);font-size:11.8px;line-height:1.5;
+    opacity:0;transform:translateY(6px);
+    transition:opacity .5s ease,transform .5s ease;
+  }
+  .log li.show{opacity:1;transform:none}
+  .log .t{color:var(--dim);flex:none;font-variant-numeric:tabular-nums}
+  .log li.ok-line{color:var(--accent)}
+  .log li.ok-line .t{color:rgba(123,241,194,.55)}
+  .console-foot{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    border-top:1px solid var(--line);
+    margin-top:16px;padding:12px 0 14px;
+    font-size:10.5px;color:var(--dim);letter-spacing:.04em;flex-wrap:wrap;
+  }
+
+  /* ---------- sections ---------- */
+  section{position:relative}
+  .section{padding:clamp(80px,11vw,150px) 0}
+  .section-head{max-width:760px;margin-bottom:clamp(44px,6vw,76px)}
+  .kicker{
+    font-family:var(--mono);font-size:11px;letter-spacing:.3em;color:var(--accent);
+    text-transform:uppercase;margin-bottom:22px;
+  }
+  h2{
+    font-size:clamp(30px,4.4vw,52px);
+    font-weight:650;line-height:1.16;letter-spacing:-.01em;
+    margin-bottom:18px;
+  }
+  .section-sub{color:var(--muted);font-size:clamp(15px,1.4vw,17px);max-width:36em}
+
+  /* pipeline */
+  .pipeline{border-top:1px solid var(--line)}
+  .flow{
+    display:grid;grid-template-columns:repeat(5,1fr);
+    gap:0;counter-reset:step;
+  }
+  .flow-step{
+    border-top:1px solid transparent;
+    padding:26px 26px 0 0;
+    position:relative;
+  }
+  .flow-step::before{
+    content:"";position:absolute;top:-1px;left:0;width:100%;height:1px;
+    background:var(--line);
+  }
+  .flow-step::after{
+    content:"";position:absolute;top:-4px;left:0;width:7px;height:7px;
+    border-radius:50%;background:var(--bg);border:1px solid var(--line-strong);
+    transition:background .3s ease,border-color .3s ease,box-shadow .3s ease;
+  }
+  .flow-step:hover::after{background:var(--accent);border-color:var(--accent);box-shadow:0 0 12px rgba(123,241,194,.55)}
+  .flow-index{font-family:var(--mono);font-size:11px;color:var(--dim);letter-spacing:.2em;display:block;margin-bottom:16px}
+  .flow-step h3{font-size:16.5px;font-weight:600;margin-bottom:9px;letter-spacing:.01em}
+  .flow-step p{color:var(--muted);font-size:13.5px;line-height:1.7}
+
+  /* capabilities */
+  .rows{border-top:1px solid var(--line)}
+  .row{
+    display:grid;grid-template-columns:64px minmax(180px,.9fr) minmax(0,1.6fr);
+    gap:clamp(16px,3vw,48px);align-items:baseline;
+    padding:clamp(24px,3.4vw,36px) 0;
+    border-bottom:1px solid var(--line);
+    transition:background .3s ease;
+  }
+  .row:hover{background:rgba(255,255,255,.015)}
+  .row-index{font-family:var(--mono);font-size:11px;color:var(--dim);letter-spacing:.2em}
+  .row h3{font-size:clamp(17px,1.8vw,20px);font-weight:600;letter-spacing:.01em}
+  .row h3 em{font-style:normal;color:var(--accent);opacity:0;margin-left:10px;transition:opacity .3s ease,transform .3s ease;display:inline-block;transform:translateX(-4px)}
+  .row:hover h3 em{opacity:1;transform:none}
+  .row p{color:var(--muted);font-size:14.5px;line-height:1.75;max-width:44em}
+
+  /* reliability */
+  .reliability{background:var(--bg-soft);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+  .points{display:grid;grid-template-columns:1fr 1fr;gap:0 clamp(40px,6vw,88px)}
+  .point{padding:30px 0 34px;border-top:1px solid var(--line)}
+  .point-tag{
+    font-family:var(--mono);font-size:10.5px;letter-spacing:.22em;color:var(--accent);
+    display:block;margin-bottom:14px;
+  }
+  .point h3{font-size:17px;font-weight:600;margin-bottom:8px}
+  .point p{color:var(--muted);font-size:14px;line-height:1.75;max-width:34em}
+
+  /* final */
+  .final{position:relative;overflow:hidden;padding:clamp(110px,15vw,190px) 0;text-align:center}
+  .final::before{
+    content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    width:min(760px,90vw);height:min(760px,90vw);border-radius:50%;pointer-events:none;
+    background:radial-gradient(circle,rgba(123,241,194,.09),transparent 62%);
+  }
+  .final .kicker{margin-bottom:26px}
+  .final h2{font-size:clamp(34px,5.6vw,68px);max-width:14em;margin:0 auto 22px}
+  .final p{color:var(--muted);font-size:clamp(15px,1.5vw,17px);margin:0 auto 40px;max-width:32em}
+  .final .actions{justify-content:center;margin-bottom:0}
+
+  footer{
+    border-top:1px solid var(--line);
+    padding:34px 0;font-family:var(--mono);font-size:11px;
+    color:var(--dim);letter-spacing:.06em;
+  }
+  .foot-inner{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  .foot-inner span{display:flex;align-items:center;gap:10px}
+  .foot-inner i{width:4px;height:4px;border-radius:50%;background:var(--accent);opacity:.5}
+
+  /* reveal */
+  .reveal{opacity:0;transform:translateY(20px);transition:opacity .8s cubic-bezier(.2,.6,.2,1),transform .8s cubic-bezier(.2,.6,.2,1)}
+  .reveal.in{opacity:1;transform:none}
+  .hero-copy > *{animation:rise .9s cubic-bezier(.2,.6,.2,1) both}
+  .hero-copy > :nth-child(1){animation-delay:.05s}
+  .hero-copy > :nth-child(2){animation-delay:.12s}
+  .hero-copy > :nth-child(3){animation-delay:.2s}
+  .hero-copy > :nth-child(4){animation-delay:.28s}
+  .hero-copy > :nth-child(5){animation-delay:.36s}
+  .hero-copy > :nth-child(6){animation-delay:.44s}
+  .hero-visual{animation:rise 1.1s cubic-bezier(.2,.6,.2,1) .3s both}
+  @keyframes rise{
+    from{opacity:0;transform:translateY(26px)}
+    to{opacity:1;transform:none}
+  }
+
+  @media (max-width:960px){
+    .hero-inner{grid-template-columns:1fr;gap:56px}
+    .hero{min-height:0;padding-top:132px}
+    .hero-visual{max-width:620px}
+    .flow{grid-template-columns:1fr 1fr}
+    .flow-step{padding:24px 24px 8px 0}
+    .row{grid-template-columns:44px 1fr;row-gap:8px}
+    .row p{grid-column:2}
+    .points{grid-template-columns:1fr}
+  }
+  @media (max-width:600px){
+    .nav a:not(.nav-cta){display:none}
+    .hero{padding-top:112px}
+    h1{letter-spacing:0}
+    .flow{grid-template-columns:1fr}
+    .flow-step{padding-right:0}
+    .row{grid-template-columns:1fr}
+    .row-index{display:none}
+    .row p{grid-column:1}
+    .console{font-size:11.5px}
+    .console-body{padding:16px 14px 0}
+    .log li{font-size:11px;gap:10px}
+    .target-name{font-size:14px}
+    .actions .btn{width:100%;justify-content:center}
+  }
+  @media (prefers-reduced-motion:reduce){
+    html{scroll-behavior:auto}
+    *,*::before,*::after{animation-duration:.001s!important;transition-duration:.001s!important}
+    .reveal{opacity:1;transform:none}
+    .log li{opacity:1;transform:none}
+  }
+</style>
+</head>
+<body>
+
+<header class="top" id="top">
+  <a class="brand" href="#top" aria-label="Packrun 首页">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true">
+      <rect width="32" height="32" rx="7" fill="none" stroke="rgba(123,241,194,.5)"/>
+      <path d="M10 23V9h5.8a4.3 4.3 0 0 1 0 8.6H13.4V23H10Z" fill="#7bf1c2"/>
+    </svg>
+    PACKRUN
+  </a>
+  <nav class="nav" aria-label="页面导航">
+    <a href="#pipeline">链路</a>
+    <a href="#capabilities">能力</a>
+    <a href="#reliability">可靠性</a>
+    <a href="https://github.com/meipeng/Packrun" target="_blank" rel="noopener">GitHub ↗</a>
+    <a class="nav-cta" href="#final">开始了解</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <p class="eyebrow">Self-hosted deploy console</p>
+        <h1>Packrun</h1>
+        <p class="promise">选目标、传包、校验、执行——<em>一次发布，全程回执。</em></p>
+        <p class="lede">中控机纳管多台业务服务器，在浏览器里完成 zip / jar 安装包的分发与执行。失败可查、版本可回滚、每一步都有审计。</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="#pipeline">查看发布链路 <span aria-hidden="true">→</span></a>
+          <a class="btn btn-ghost" href="#capabilities">能力一览</a>
+        </div>
+        <p class="hero-meta">
+          <span>单包 ≤ 512MB</span>
+          <span>SHA256 双端校验</span>
+          <span>动态口令确认</span>
+        </p>
+      </div>
+
+      <div class="hero-visual">
+        <div class="console" role="img" aria-label="Packrun 控制台任务回执示意">
+          <div class="console-bar">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+            <span class="console-title">packrun://control-center</span>
+            <span class="console-live"><i></i>LIVE</span>
+          </div>
+          <div class="console-body">
+            <div class="target">
+              <div class="target-head">
+                <span class="mono-label">TARGET</span>
+                <span class="pill">已连接</span>
+              </div>
+              <div class="target-name">prod-web-01</div>
+              <div class="target-path">/opt/apps/order-service</div>
+              <div class="meters">
+                <span>load <b>0.42</b></span>
+                <span>mem <b>38%</b></span>
+                <span>disk <b>61%</b></span>
+              </div>
+            </div>
+            <ol class="log" id="log">
+              <li><span class="t">10:24:01</span><span>选择目标 · prod-web-01</span></li>
+              <li><span class="t">10:24:03</span><span>上传 order-service-2.4.1.jar · 48.2 MB</span></li>
+              <li><span class="t">10:24:05</span><span>SHA256 校验通过 · 指纹匹配</span></li>
+              <li><span class="t">10:24:06</span><span>前置脚本 systemctl stop order-service</span></li>
+              <li><span class="t">10:24:09</span><span>解包完成 · 已备份 v2.4.0</span></li>
+              <li><span class="t">10:24:12</span><span>后置脚本 systemctl restart order-service</span></li>
+              <li class="ok-line"><span class="t">10:24:14</span><span>成功 · 回执 task #4821</span></li>
+            </ol>
+            <div class="console-foot">
+              <span class="mono-label">RECEIPT</span>
+              <span>SHA256 3f8c…a91d · 审计已记录</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section pipeline" id="pipeline">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="kicker">01 — 发布链路</p>
+        <h2>五个动作，一条链路。</h2>
+        <p class="section-sub">每一步都有状态，每个状态都有回执。不用再翻终端日志拼凑一次发布到底发生了什么。</p>
+      </div>
+      <div class="flow">
+        <div class="flow-step reveal">
+          <span class="flow-index">01</span>
+          <h3>选择目标</h3>
+          <p>选服务器与部署目录，目录策略和最近一次检测的负载一目了然。</p>
+        </div>
+        <div class="flow-step reveal">
+          <span class="flow-index">02</span>
+          <h3>上传安装包</h3>
+          <p>拖入 zip 或 jar，自动计算 SHA256 并登记，也可复用最近上传的历史包。</p>
+        </div>
+        <div class="flow-step reveal">
+          <span class="flow-index">03</span>
+          <h3>双端校验</h3>
+          <p>中控登记、目标机复核，指纹或校验值不一致立即终止，不覆盖现有版本。</p>
+        </div>
+        <div class="flow-step reveal">
+          <span class="flow-index">04</span>
+          <h3>脚本执行</h3>
+          <p>前置校验失败即停；后置脚本在同批目录全部更新完成后统一执行。</p>
+        </div>
+        <div class="flow-step reveal">
+          <span class="flow-index">05</span>
+          <h3>任务回执</h3>
+          <p>逐步日志、脚本快照与失败原因全部落库，任务状态与操作人可追溯。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="capabilities">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="kicker">02 — 能力</p>
+        <h2>管住服务器，也管住每一次改动。</h2>
+        <p class="section-sub">从连接、凭据到目录策略与脚本，一次配置，按同一套规则重复执行。</p>
+      </div>
+      <div class="rows">
+        <div class="row reveal">
+          <span class="row-index">A</span>
+          <h3>多服务器纳管 <em aria-hidden="true">↗</em></h3>
+          <p>SSH 连接、主机指纹与负载采集统一管理。凭据可引用中控机文件、环境变量，或经 AES-256-GCM 加密后入库。</p>
+        </div>
+        <div class="row reveal">
+          <span class="row-index">B</span>
+          <h3>目录级策略 <em aria-hidden="true">↗</em></h3>
+          <p>覆盖策略、自动备份、保留版本数与空间阈值按目录配置，发布前就能确认这次会动什么、留下什么。</p>
+        </div>
+        <div class="row reveal">
+          <span class="row-index">C</span>
+          <h3>脚本编排 <em aria-hidden="true">↗</em></h3>
+          <p>前置校验与部署后执行分离，执行身份与超时逐条配置。只改包装机，不需要改发布流程。</p>
+        </div>
+        <div class="row reveal">
+          <span class="row-index">D</span>
+          <h3>审计与回滚 <em aria-hidden="true">↗</em></h3>
+          <p>生产发布需动态口令确认，真实 IP 与动作写入审计日志。历史批次一键重新发布，生成新任务而不是覆盖记录。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section reliability" id="reliability">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <p class="kicker">03 — 可靠性</p>
+        <h2>断网、重启、写满，都不留下半截包。</h2>
+        <p class="section-sub">上传与执行按失败场景设计，而不是按顺利路径设计。</p>
+      </div>
+      <div class="points">
+        <div class="point reveal">
+          <span class="point-tag">ATOMIC WRITE</span>
+          <h3>原子写入</h3>
+          <p>安装包先写入临时文件，fsync 后原子改名。断网、进程崩溃或磁盘写满，都不会在仓库里留下不完整的包。</p>
+        </div>
+        <div class="point reveal">
+          <span class="point-tag">IDEMPOTENT RETRY</span>
+          <h3>幂等重试</h3>
+          <p>网络中断或网关错误自动重试一次，重试携带幂等令牌，服务端直接返回已登记记录，不会产生重复条目。</p>
+        </div>
+        <div class="point reveal">
+          <span class="point-tag">RESTART RECOVERY</span>
+          <h3>重启恢复</h3>
+          <p>服务重启后排队任务自动重新入队，已开始的任务进入「待恢复」，可继续执行或标记失败，不会卡在「执行中」。</p>
+        </div>
+        <div class="point reveal">
+          <span class="point-tag">EARLY REJECTION</span>
+          <h3>超限前置拦截</h3>
+          <p>超过 512MB 的安装在读包之前就被拒绝，不必等到传完才报错；空间阈值也让目录不会悄悄被撑满。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="final" id="final">
+    <div class="wrap">
+      <p class="kicker reveal">PACKRUN</p>
+      <h2 class="reveal">部署完成，只看回执。</h2>
+      <p class="reveal">自托管、可审计、可回滚。把不可见的部署，变成可以复述的证据。</p>
+      <div class="actions reveal">
+        <a class="btn btn-primary" href="https://github.com/meipeng/Packrun" target="_blank" rel="noopener">查看 GitHub 仓库 <span aria-hidden="true">→</span></a>
+        <a class="btn btn-ghost" href="#pipeline">回到发布链路</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot-inner">
+    <span>PACKRUN <i></i> 自托管部署中控台</span>
+    <span>Go · Vue 3 · frp</span>
+    <a href="https://github.com/meipeng/Packrun" target="_blank" rel="noopener">github.com/meipeng/Packrun ↗</a>
+    <span>© 2026</span>
+  </div>
+</footer>
+
+<script>
+  (function () {
+    var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    var header = document.querySelector(".top");
+    function onScroll() {
+      header.classList.toggle("scrolled", window.scrollY > 24);
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+
+    if (!reduce && "IntersectionObserver" in window) {
+      var observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("in");
+            observer.unobserve(entry.target);
+          }
+        });
+      }, { threshold: 0.16, rootMargin: "0px 0px -8% 0px" });
+      document.querySelectorAll(".reveal").forEach(function (el, i) {
+        el.style.transitionDelay = (Math.min(i % 5, 4) * 0.06) + "s";
+        observer.observe(el);
+      });
+    } else {
+      document.querySelectorAll(".reveal").forEach(function (el) { el.classList.add("in"); });
+    }
+
+    var lines = Array.prototype.slice.call(document.querySelectorAll("#log li"));
+    if (reduce) {
+      lines.forEach(function (li) { li.classList.add("show"); });
+      return;
+    }
+
+    var timers = [];
+    function clearTimers() {
+      timers.forEach(clearTimeout);
+      timers = [];
+    }
+    function play() {
+      clearTimers();
+      lines.forEach(function (li) { li.classList.remove("show"); });
+      lines.forEach(function (li, i) {
+        timers.push(setTimeout(function () { li.classList.add("show"); }, 550 + i * 620));
+      });
+      timers.push(setTimeout(play, 550 + lines.length * 620 + 4200));
+    }
+    play();
+  })();
+</script>
+</body>
+</html>

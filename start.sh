@@ -15,10 +15,10 @@ APP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PACKRUN_BIN="${PACKRUN_BIN:-$APP_ROOT/server/bin/packrund}"
 PACKRUN_CONFIG="${PACKRUN_CONFIG:-$APP_ROOT/server/configs/config.yaml}"
-# 仅在显式设置时覆盖 config.yaml 的 server.addr；未设置时沿用配置文件（默认 0.0.0.0:9000）。
+# 仅在显式设置时覆盖 config.yaml 的 server.addr；未设置时沿用配置文件（默认 127.0.0.1:9000）。
 # 避免改 config.yaml 的监听地址却不生效（外部访问时表现为 ERR_CONNECTION_REFUSED）。
 PACKRUN_ADDR_SET="${PACKRUN_ADDR:+1}"
-PACKRUN_ADDR="${PACKRUN_ADDR:-0.0.0.0:9000}"
+PACKRUN_ADDR="${PACKRUN_ADDR:-127.0.0.1:9000}"
 
 # 部署子路径：默认 "/packrun"；如需根路径填 "/"。
 # 未通过环境变量或脚本修改时，沿用 config.yaml 的 server.base_path。
@@ -95,12 +95,17 @@ location / {
     proxy_set_header X-Real-IP         \$remote_addr;
     proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
-    client_max_body_size 200m;
+    # WebSocket 透传（浏览器终端）：需在 http {} 上下文配套
+    # map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
+    proxy_set_header Upgrade    \$http_upgrade;
+    proxy_set_header Connection \$connection_upgrade;
+    client_max_body_size 522m;
     proxy_request_buffering off;
     proxy_buffering         off;
     proxy_connect_timeout   10s;
     proxy_send_timeout      600s;
-    proxy_read_timeout      600s;
+    # 覆盖终端空闲超时（默认 600s，看门狗扫描最坏 630s）
+    proxy_read_timeout      700s;
 }
 EOF
     return
@@ -121,12 +126,17 @@ location ${base}/ {
     proxy_set_header X-Real-IP         \$remote_addr;
     proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
-    client_max_body_size 200m;
+    # WebSocket 透传（浏览器终端）：需在 http {} 上下文配套
+    # map \$http_upgrade \$connection_upgrade { default upgrade; '' ''; }
+    proxy_set_header Upgrade    \$http_upgrade;
+    proxy_set_header Connection \$connection_upgrade;
+    client_max_body_size 522m;
     proxy_request_buffering off;
     proxy_buffering         off;
     proxy_connect_timeout   10s;
     proxy_send_timeout      600s;
-    proxy_read_timeout      600s;
+    # 覆盖终端空闲超时（默认 600s，看门狗扫描最坏 630s）
+    proxy_read_timeout      700s;
 }
 EOF
 }

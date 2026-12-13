@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CaretBottom, Delete, Folder, Plus, Setting, UploadFilled } from '@element-plus/icons-vue'
+import { CaretBottom, CaretRight, Delete, EditPen, Folder, Plus, Setting, UploadFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import {
   directoryApi,
@@ -27,6 +27,38 @@ const isAdmin = computed(() => auth.user?.role === 'admin')
 // ---------- 数据 ----------
 const projects = ref<Project[]>([])
 const current = ref<Project | null>(null)
+
+// 顶层项目（没有上级）只作分组用途：不展示「项目设置」与上传/发布入口。
+// 层级判断与树形归属一致，以 parentId 为准（服务端同样只认 parentId；编辑弹窗里「不选上级」即顶层）。
+const isTopLevel = computed(() => !!current.value && !current.value.parentId)
+
+// 工作项目树：父项目本身也是可发布项目，子项目仅作归属分组展示。
+// 列表按扁平展示（不缩进），isChild 只用于在名称前加「子」标签，因此以实际挂载结果为准，
+// 而不是 parentId —— 父项目不可见时会被提升为根，此时不应打子项目标签。
+type ProjectTreeNode = Project & { children: ProjectTreeNode[]; isChild: boolean; isGroupStart: boolean }
+const projectTree = computed<ProjectTreeNode[]>(() => {
+  const nodes = new Map<number, ProjectTreeNode>()
+  for (const p of projects.value) nodes.set(p.id, { ...p, children: [], isChild: false, isGroupStart: false })
+  const roots: ProjectTreeNode[] = []
+  for (const p of projects.value) {
+    const node = nodes.get(p.id)
+    if (!node) continue
+    const parent = p.parentId ? nodes.get(p.parentId) : undefined
+    // 父项目不可见（非管理员只返回被授权项目）时提升为根，避免节点凭空消失。
+    if (parent && parent.id !== node.id) {
+      node.isChild = true
+      parent.children.push(node)
+    } else roots.push(node)
+  }
+  // 每组（上级项目 + 其子项目）之间留一条浅灰分隔线，除首组外都算分组起点。
+  roots.forEach((node, i) => {
+    node.isGroupStart = i > 0
+  })
+  return roots
+})
+const treeRef = ref<any>(null)
+// 用户手动收起的分组（按项目 id 记录）：列表刷新会重建树节点并默认展开，这里用于恢复收起状态。
+const collapsedIds = new Set<number>()
 const history = ref<ProjectHistoryItem[]>([])
 const packages = ref<Package[]>([])
 const servers = ref<Server[]>([])
@@ -51,13 +83,16 @@ const uploadLabel = computed(() => {
 
 const dialog = reactive({
   createVisible: false,
+  editVisible: false,
   settingsVisible: false,
   rollbackVisible: false,
   publishVisible: false,
   saving: false,
+  editing: false,
   publishing: false,
   rollbacking: false,
-  createForm: { name: '', code: '', description: '', scriptId: undefined as number | undefined },
+  createForm: { name: '', description: '', scriptId: undefined as number | undefined, parentId: undefined as number | undefined },
+  editForm: { id: 0, name: '', description: '', parentId: undefined as number | undefined },
   settingsForm: {
     directoryIds: [] as number[],
     memberIds: [] as number[],
@@ -91,6 +126,27 @@ const canManage = computed(() => {
   if (!p || !auth.user) return false
   return isAdmin.value || p.ownerId === auth.user.id
 })
+
+// 树节点操作权限与项目设置一致：管理员或项目创建者可改名/删除；新建子项目不做限制（后端校验）。
+function canManageNode(p: Project) {
+  return isAdmin.value || p.ownerId === auth.user?.id
+}
+
+// 编辑弹窗的上级项目候选：排除自己（子孙由后端防环校验兜底）。
+const editParentOptions = computed(() => projects.value.filter((p) => p.id !== dialog.editForm.id))
+
+// 选中项变化或项目列表刷新后同步高亮，保证树里始终能定位当前项目；
+// 列表刷新会重建树节点（默认展开），这里把用户已收起的节点按 id 重新收起，避免状态被刷新重置。
+watch(
+  [projectTree, () => current.value?.id],
+  async () => {
+    await nextTick()
+    if (current.value) treeRef.value?.setCurrentKey(current.value.id)
+    collapsedIds.forEach((id) => treeRef.value?.getNode?.(id)?.collapse())
+  },
+  { immediate: true },
+)
+
 const selectedHistory = computed(() => history.value.find((h) => h.batchNo === selectedBatch.value) || null)
 const activeBatch = computed(() => history.value.find((h) => h.status === 'running') || history.value[0] || null)
 
@@ -138,8 +194,10 @@ const statusMeta: Record<string, { label: string; type: 'success' | 'danger' | '
 const envTag = (env: string) => envMeta(env) || { label: env, type: 'info' }
 
 // ---------- 加载 ----------
+// 已有数据时走静默刷新：不弹全屏 loading 遮罩，避免整块闪白与二次布局。
 async function loadProjects(keepSelection = true) {
-  loading.value = true
+  const showMask = !projects.value.length
+  if (showMask) loading.value = true
   try {
     const list = await projectApi.list()
     projects.value = list
@@ -158,9 +216,27 @@ async function loadProjects(keepSelection = true) {
   } catch (e: any) {
     ElMessage.error(e.message)
   } finally {
-    loading.value = false
+    if (showMask) loading.value = false
   }
 }
+
+// 最近上传按当前项目拉取：切换项目时只看到该项目下自己上传的包。
+async function loadPackages() {
+  const projectID = current.value?.id
+  if (!projectID) {
+    packages.value = []
+    return
+  }
+  try {
+    const list = await packageApi.list(projectID)
+    // 快速切换项目时丢弃过期响应，避免列表错位
+    if (current.value?.id === projectID) packages.value = list
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
+watch(() => current.value?.id, () => void loadPackages())
 
 async function refreshHistory() {
   if (!current.value) return
@@ -233,8 +309,7 @@ onMounted(async () => {
   void loadUsers()
   await loadProjects(false)
   try {
-    const [pk, sv, sc] = await Promise.all([packageApi.list(), serverApi.list(), scriptApi.list()])
-    packages.value = pk
+    const [sv, sc] = await Promise.all([serverApi.list(), scriptApi.list()])
     servers.value = sv
     scripts.value = sc
     allDirs.value = await directoryApi.list()
@@ -245,9 +320,9 @@ onMounted(async () => {
 
 onBeforeUnmount(stopPolling)
 
-// ---------- 新建项目 ----------
-function openCreate() {
-  dialog.createForm = { name: '', code: '', description: '', scriptId: undefined }
+// ---------- 新建 / 编辑项目 ----------
+function openCreate(parent?: Project) {
+  dialog.createForm = { name: '', description: '', scriptId: undefined, parentId: parent?.id }
   dialog.createVisible = true
 }
 
@@ -259,14 +334,77 @@ async function saveCreate() {
   dialog.saving = true
   try {
     const p = await projectApi.create(dialog.createForm)
-    ElMessage.success(`已创建项目「${p.name}」，请在项目设置中绑定更新目录与成员`)
     dialog.createVisible = false
-    await loadProjects()
+    // 服务端按 id 升序返回列表，新项目追加到末尾即可与后续刷新保持一致；
+    // 这里只做增量插入，避免 loadProjects 全量重载引起树重建与遮罩闪烁。
+    projects.value = [...projects.value, p]
+    // 新项目必然没有发布记录与安装包：先清空再切换，避免短暂回显上一个项目的内容。
+    history.value = []
+    packages.value = []
+    ElMessage.success(
+      p.parentId
+        ? `已创建子项目「${p.name}」，请在项目设置中绑定更新目录与成员`
+        : `已创建顶层项目「${p.name}」，请在其子项目中配置目录并发布`,
+    )
+    // 只切一次选中态：历史、安装包各拉取一次，不再二次触发列表刷新。
     selectProject(p)
+    await nextTick()
+    // 新节点可能落在列表可视区之外：仅按需滚动到可见位置（block: nearest 不做多余滚动）。
+    const row = treeRef.value?.$el?.querySelector?.(`[data-key="${p.id}"]`) as HTMLElement | null
+    row?.scrollIntoView?.({ block: 'nearest' })
   } catch (e: any) {
     ElMessage.error(e.message)
   } finally {
     dialog.saving = false
+  }
+}
+
+function openRename(p: Project) {
+  dialog.editForm = { id: p.id, name: p.name, description: p.description || '', parentId: p.parentId || undefined }
+  dialog.editVisible = true
+}
+
+async function saveRename() {
+  const form = dialog.editForm
+  if (!form.name.trim()) {
+    ElMessage.warning('请填写项目名称')
+    return
+  }
+  dialog.editing = true
+  try {
+    // parentId 传 0 表示移动到顶层
+    const updated = await projectApi.update(form.id, {
+      name: form.name.trim(),
+      description: form.description.trim(),
+      parentId: form.parentId ?? 0,
+    })
+    ElMessage.success('项目已保存')
+    dialog.editVisible = false
+    const idx = projects.value.findIndex((x) => x.id === updated.id)
+    if (idx >= 0) projects.value[idx] = updated
+    if (current.value?.id === updated.id) current.value = updated
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  } finally {
+    dialog.editing = false
+  }
+}
+
+function onNodeClick(data: ProjectTreeNode) {
+  const p = projects.value.find((x) => x.id === data.id)
+  if (p) selectProject(p)
+}
+
+// 行首箭头沿用 el-tree 自带的展开/收起：有子项目时切换状态并记住，叶子节点不响应。
+function toggleNode(node: any) {
+  if (!node?.childNodes?.length) return
+  const id = node.data?.id
+  if (node.expanded) {
+    node.collapse()
+    if (typeof id === 'number') collapsedIds.add(id)
+  } else {
+    node.expand()
+    if (typeof id === 'number') collapsedIds.delete(id)
   }
 }
 
@@ -318,9 +456,7 @@ async function saveSettings() {
   }
 }
 
-async function removeProject() {
-  const p = current.value
-  if (!p) return
+async function removeProjectNode(p: Project) {
   try {
     await ElMessageBox.confirm(`确定删除项目「${p.name}」？绑定关系与成员授权将移除，历史任务保留。`, '删除项目', {
       type: 'warning',
@@ -335,12 +471,16 @@ async function removeProject() {
     await projectApi.remove(p.id)
     ElMessage.success('项目已删除')
     dialog.settingsVisible = false
-    current.value = null
-    history.value = []
-    await loadProjects(false)
+    if (current.value?.id === p.id) history.value = []
+    await loadProjects(true)
   } catch (e: any) {
+    // 有子项目时后端会拒绝删除并返回提示
     ElMessage.error(e.message)
   }
+}
+
+async function removeProject() {
+  if (current.value) await removeProjectNode(current.value)
 }
 
 // ---------- 部署空间 ----------
@@ -353,7 +493,7 @@ function onFileChange(file: any) {
     return
   }
   if (raw.size > MAX_PACKAGE_BYTES) {
-    ElMessage.error('单包不得超过 200MB')
+    ElMessage.error('单包不得超过 512MB')
     return
   }
   publishError.value = ''
@@ -493,7 +633,7 @@ async function doPublish() {
       const pkg = await packageApi.upload(
         staged.value.file,
         (pct) => (uploadState.pct = pct),
-        { onRetry: (attempt) => (uploadState.retry = attempt) },
+        { projectId: p.id, onRetry: (attempt) => (uploadState.retry = attempt) },
       )
       uploadState.retry = 0
       packages.value.unshift(pkg)
@@ -585,26 +725,79 @@ const dirLabel = (d: Directory) => {
         <h2 class="pr-title">项目工作台</h2>
         <p class="pr-subtitle">选中项目 → 拖入发布包 → 一键发布；发布历史支持回滚到之前上传的压缩包。</p>
       </div>
-      <el-button type="primary" :icon="Plus" @click="openCreate">新建项目</el-button>
+      <el-button type="primary" :icon="Plus" @click="openCreate()">新建项目</el-button>
     </div>
 
     <div v-loading="loading" class="ws-grid">
       <!-- 项目列表 -->
       <aside class="col-list">
         <div class="pr-card list-card">
-          <h3 class="card-title"><el-icon><Folder /></el-icon>工作项目</h3>
-          <div class="proj-items">
-            <div
-              v-for="p in projects"
-              :key="p.id"
-              class="proj-item"
-              :class="{ active: p.id === current?.id }"
-              @click="selectProject(p)"
-            >
-              <span class="dot"></span>
-              <span class="proj-name">{{ p.name }}</span>
-              <span class="proj-ver pr-mono">{{ p.version }}</span>
+          <div class="list-head">
+            <h3 class="card-title"><el-icon><Folder /></el-icon>工作项目</h3>
+            <!-- 行内空间窄，三个操作统一放在标题栏，作用于当前选中项目 -->
+            <div class="list-ops">
+              <button
+                type="button"
+                class="ops-btn"
+                :disabled="!current"
+                title="在选中项目下新建子项目"
+                @click="openCreate(current ?? undefined)"
+              >
+                <el-icon><Plus /></el-icon>
+              </button>
+              <button
+                type="button"
+                class="ops-btn"
+                :disabled="!current || !canManageNode(current)"
+                title="编辑选中项目"
+                @click="current && openRename(current)"
+              >
+                <el-icon><EditPen /></el-icon>
+              </button>
+              <button
+                type="button"
+                class="ops-btn danger"
+                :disabled="!current || !canManageNode(current)"
+                title="删除选中项目"
+                @click="current && removeProjectNode(current)"
+              >
+                <el-icon><Delete /></el-icon>
+              </button>
             </div>
+          </div>
+          <div class="proj-items">
+            <el-tree
+              v-if="projectTree.length"
+              ref="treeRef"
+              class="proj-tree"
+              :data="projectTree"
+              node-key="id"
+              :props="{ label: 'name', children: 'children' }"
+              :expand-on-click-node="false"
+              :indent="0"
+              highlight-current
+              :current-node-key="current?.id"
+              default-expand-all
+              @node-click="onNodeClick"
+            >
+              <template #default="{ node, data }">
+                <div class="proj-node" :class="{ 'group-start': data.isGroupStart }">
+                  <!-- 原圆点位置换成折叠箭头：有子项目时可点开/收起（沿用 el-tree 展开状态），叶子行留同尺寸空位保证名称对齐 -->
+                  <span
+                    class="proj-toggle"
+                    :class="{ expanded: node.expanded, 'is-leaf': !node.childNodes.length }"
+                    :title="!node.childNodes.length ? undefined : node.expanded ? '收起子项目' : '展开子项目'"
+                    @click.stop="toggleNode(node)"
+                  >
+                    <el-icon v-if="node.childNodes.length"><CaretRight /></el-icon>
+                  </span>
+                  <!-- 扁平列表不缩进，用「子」标签表达归属：紧跟在上级项目行之后 -->
+                  <span v-if="data.isChild" class="proj-child-tag" title="子项目">子</span>
+                  <!-- 行内只放名称，版本号不在此展示（选中后可在右侧信息卡查看） -->
+                  <span class="proj-name" :title="data.name">{{ data.name }}</span>
+                </div>
+              </template>
+            </el-tree>
             <el-empty v-if="!projects.length" description="还没有工作项目" :image-size="70" />
           </div>
           <div class="list-foot">
@@ -625,13 +818,14 @@ const dirLabel = (d: Directory) => {
               <el-tag v-for="m in current.members" :key="m.id" effect="light" type="info" class="member-tag">
                 {{ m.displayName || m.username }}
               </el-tag>
-              <el-button :icon="Setting" @click="openSettings" :disabled="!canManage">项目设置</el-button>
+              <el-button v-if="!isTopLevel" :icon="Setting" @click="openSettings" :disabled="!canManage">项目设置</el-button>
             </span>
           </div>
           <div class="proj-desc" v-if="current.description">{{ current.description }}</div>
+          <div class="proj-tip" v-if="isTopLevel">顶层项目用于分组：更新目录、上传与发布请在其子项目中操作。</div>
         </div>
 
-        <div class="pr-card">
+        <div class="pr-card" v-if="!isTopLevel || current.dirs.length">
           <h3 class="card-title">更新目录</h3>
           <div class="card-sub">项目绑定的部署目标，发布时同包更新全部目录</div>
           <div class="dir-row" v-for="d in current.dirs" :key="d.id">
@@ -650,18 +844,18 @@ const dirLabel = (d: Directory) => {
           />
         </div>
 
-        <div class="pr-card deploy-card">
+        <div class="pr-card deploy-card" v-if="!isTopLevel">
           <h3 class="card-title">部署空间</h3>
           <div class="card-sub">把发布包拖入下方区域，或从最近上传中选择</div>
 
           <el-upload drag :auto-upload="false" :show-file-list="false" :on-change="onFileChange" accept=".zip,.jar" class="uploader" :disabled="!current.dirs.length || dialog.publishing">
             <el-icon class="upload-icon"><UploadFilled /></el-icon>
             <div class="upload-text">拖拽 zip / jar 到此处，或点击选择文件</div>
-            <div class="upload-hint">单包上限 200MB；发布时上传并自动校验 SHA256</div>
+            <div class="upload-hint">单包上限 512MB；支持断点续传与相同文件秒传</div>
           </el-upload>
 
           <div class="pkg-list" v-if="packages.length">
-            <div class="pkg-head">最近上传<span style="font-weight: 400; font-size: 11px; opacity: 0.65">（仅显示本人上传）</span></div>
+            <div class="pkg-head">最近上传<span style="font-weight: 400; font-size: 11px; opacity: 0.65">（仅显示本项目上传）</span></div>
             <template v-for="g in recentGroups" :key="g.key">
               <div class="pkg-day pkg-day-head" @click="toggleDay(g.key, g.isToday)">
                 <el-icon class="pkg-caret" :class="{ folded: dayCollapsed(g.key, g.isToday) }"><CaretBottom /></el-icon>
@@ -833,18 +1027,21 @@ const dirLabel = (d: Directory) => {
     </div>
 
     <!-- 新建项目 -->
-    <el-dialog v-model="dialog.createVisible" title="新建工作项目" width="480px">
+    <el-dialog v-model="dialog.createVisible" :title="dialog.createForm.parentId ? '新建子项目' : '新建工作项目'" width="480px">
       <el-form label-width="92px">
         <el-form-item label="项目名称" required>
           <el-input v-model="dialog.createForm.name" placeholder="如：报表服务" />
         </el-form-item>
-        <el-form-item label="项目标识">
-          <el-input v-model="dialog.createForm.code" placeholder="如：report-export（小写字母/数字/连字符）" />
-        </el-form-item>
         <el-form-item label="描述">
           <el-input v-model="dialog.createForm.description" placeholder="一句话描述该项目" />
         </el-form-item>
-        <el-form-item label="部署后脚本">
+        <el-form-item label="上级项目">
+          <el-select v-model="dialog.createForm.parentId" clearable filterable placeholder="不选则创建为顶层项目" style="width: 100%">
+            <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+          <div class="form-tip">子项目挂在所选项目下展示；顶层项目只作分组，不参与发布。</div>
+        </el-form-item>
+        <el-form-item label="部署后脚本" v-if="dialog.createForm.parentId">
           <el-select v-model="dialog.createForm.scriptId" clearable placeholder="不执行部署后脚本" style="width: 100%">
             <el-option v-for="s in postScripts" :key="s.id" :label="`${s.name}（${s.timeoutSec}s）`" :value="s.id" />
           </el-select>
@@ -854,6 +1051,28 @@ const dirLabel = (d: Directory) => {
       <template #footer>
         <el-button @click="dialog.createVisible = false">取消</el-button>
         <el-button type="primary" :loading="dialog.saving" @click="saveCreate">创建项目</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 编辑项目：改名、描述与归属调整 -->
+    <el-dialog v-model="dialog.editVisible" title="编辑项目" width="480px">
+      <el-form label-width="92px">
+        <el-form-item label="项目名称" required>
+          <el-input v-model="dialog.editForm.name" maxlength="64" placeholder="如：报表服务" @keyup.enter="saveRename" />
+        </el-form-item>
+        <el-form-item label="描述">
+          <el-input v-model="dialog.editForm.description" maxlength="255" placeholder="一句话描述该项目" />
+        </el-form-item>
+        <el-form-item label="上级项目">
+          <el-select v-model="dialog.editForm.parentId" clearable filterable placeholder="不选则移动为顶层项目" style="width: 100%">
+            <el-option v-for="p in editParentOptions" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+          <div class="form-tip">调整归属只影响工作台展示层级，不影响发布配置与历史。</div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="dialog.editVisible = false">取消</el-button>
+        <el-button type="primary" :loading="dialog.editing" @click="saveRename">保存</el-button>
       </template>
     </el-dialog>
 
@@ -953,32 +1172,39 @@ const dirLabel = (d: Directory) => {
 .col-list {
   grid-area: list;
   display: flex;
+  /* 栅格项默认 min-width:auto：项目名不换行会按最小内容宽度把列撑开，进而盖住中间列 */
+  min-width: 0;
 }
 
 .col-list .pr-card {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
 
 .col-main {
   grid-area: main;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
-.col-main > .pr-card:last-child {
+/* 最后一张卡撑满剩余高度；顶层项目只剩头部卡片时不撑高 */
+.col-main > .pr-card:last-child:not(.head-card) {
   flex: 1;
 }
 
 .col-hist {
   grid-area: hist;
   display: flex;
+  min-width: 0;
 }
 
 .col-hist .pr-card {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
@@ -992,60 +1218,174 @@ const dirLabel = (d: Directory) => {
   margin: 0 0 4px;
 }
 
+/* 列表卡片标题栏：左侧标题 + 右侧操作，操作常驻可见、不占项目行空间 */
+.list-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.list-head .card-title {
+  margin: 0;
+  min-width: 0;
+}
+
+.list-ops {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.ops-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #8b93a3;
+  font-size: 14px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.ops-btn:hover:not(:disabled) {
+  background: #f1f3f8;
+  color: var(--pr-brand);
+}
+
+.ops-btn.danger:hover:not(:disabled) {
+  background: #fdf0f0;
+  color: var(--pr-danger);
+}
+
+.ops-btn:disabled {
+  color: #ccd1da;
+  cursor: not-allowed;
+}
+
 .card-sub {
   font-size: 12px;
   color: var(--pr-sub);
   margin-bottom: 14px;
 }
 
-/* 项目列表 */
+/* 项目树 */
 .proj-items {
   flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  min-width: 0;
+  /* 预留空状态高度：首个项目创建后卡片高度不塌陷，避免列表区上下跳动 */
+  min-height: 130px;
 }
 
-.proj-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 10px 12px;
+.proj-tree :deep(.el-tree-node__content) {
+  height: 34px;
+  padding-right: 6px;
+  margin-bottom: 2px;
   border: 1px solid transparent;
   border-radius: 9px;
-  cursor: pointer;
-  font-size: 13px;
+  background: #ffffff;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
 }
 
-.proj-item:hover {
+.proj-tree :deep(.el-tree-node__content:hover) {
   background: #f4f6fb;
 }
 
-.proj-item.active {
+.proj-tree :deep(.el-tree-node.is-current > .el-tree-node__content) {
   background: var(--pr-brand-soft);
   border-color: #c9d9ff;
 }
 
-.proj-item .dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #c3cbd9;
-  flex-shrink: 0;
+/* 树形数据扁平展示：不显示层级缩进与展开箭头，所有行左对齐 */
+.proj-tree :deep(.el-tree-node__expand-icon) {
+  display: none;
 }
 
-.proj-item.active .dot {
-  background: var(--pr-brand);
+.proj-node {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-width: 0;
+  padding-right: 2px;
+  font-size: 13px;
+}
+
+/* 行首折叠箭头：替换原 8px 圆点，视觉尺寸/位置/颜色一致。
+   盒体 20px 用 -6px 外边距压回 8px 占位，既保持行内排布不变，又留出可点的热区。 */
+.proj-toggle {
+  width: 20px;
+  height: 20px;
+  margin: -6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #c3cbd9;
+  font-size: 8px;
+  cursor: pointer;
+}
+
+.proj-toggle.is-leaf {
+  cursor: default;
+}
+
+.proj-toggle .el-icon {
+  transition: transform 0.15s ease;
+}
+
+.proj-toggle.expanded .el-icon {
+  transform: rotate(90deg);
+}
+
+.proj-tree :deep(.el-tree-node.is-current > .el-tree-node__content) .proj-toggle {
+  color: var(--pr-brand);
+}
+
+/* 分组之间一条浅灰细线：让「上级项目 + 其子项目」成块，仍然不缩进 */
+.proj-tree :deep(.el-tree-node__content:has(> .proj-node.group-start)) {
+  position: relative;
+  margin-top: 10px;
+}
+
+.proj-tree :deep(.el-tree-node__content:has(> .proj-node.group-start))::before {
+  content: '';
+  position: absolute;
+  top: -6px;
+  left: 2px;
+  right: 2px;
+  height: 1px;
+  background: var(--pr-line);
+}
+
+/* 子项目标签：固定尺寸的小灰标，只表达归属，不改变行高与行宽 */
+.proj-child-tag {
+  flex-shrink: 0;
+  height: 15px;
+  padding: 0 4px;
+  line-height: 15px;
+  font-size: 10px;
+  color: #7b8496;
+  background: #f1f3f8;
+  border-radius: 4px;
+  /* 与项目名贴紧，和圆点保持默认间距 */
+  margin-right: -4px;
 }
 
 .proj-name {
   font-weight: 600;
-}
-
-.proj-ver {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--pr-sub);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .list-foot {
@@ -1095,6 +1435,13 @@ const dirLabel = (d: Directory) => {
   color: var(--pr-sub);
 }
 
+/* 顶层项目提示：说明为什么这里没有设置与上传入口 */
+.proj-tip {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--pr-sub);
+}
+
 /* 目录 */
 .dir-row {
   display: flex;
@@ -1118,6 +1465,8 @@ const dirLabel = (d: Directory) => {
 .dir-path {
   font-size: 13px;
   font-weight: 600;
+  /* 窄屏下长路径按需换行，避免撑破卡片把内容挤出可视区 */
+  overflow-wrap: anywhere;
 }
 
 .dir-meta {

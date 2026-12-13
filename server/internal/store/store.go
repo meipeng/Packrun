@@ -27,13 +27,33 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		}
 	}
 
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", cfg.Storage.DBPath)
+	// SQLite 连接参数：
+	//   - WAL + busy_timeout：读不阻塞写，写锁最多等待 5 秒；
+	//   - synchronous=NORMAL：WAL 下提交不再强制 fsync，写入吞吐显著提升
+	//     （断电可能丢最后几个已提交事务，但数据库本身不会损坏）；
+	//   - temp_store/cache_size/mmap_size：减少临时表与页缓存的磁盘往返。
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"+
+		"&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)"+
+		"&_pragma=cache_size(-16000)&_pragma=mmap_size(268435456)", cfg.Storage.DBPath)
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
+		// 复用预编译语句，减少高频查询的 SQL 解析开销。
+		PrepareStmt: true,
+		// 单条写入不再自动包 BEGIN/COMMIT；需要原子性的多步操作已显式使用事务。
+		SkipDefaultTransaction: true,
 	})
 	if err != nil {
 		return nil, err
 	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("获取数据库连接失败: %w", err)
+	}
+	// SQLite 同一时刻只有一个写者：限制连接数避免大量连接争抢写锁；
+	// idle 与 open 对齐，避免连接反复重建时重复执行 pragma。
+	sqlDB.SetMaxOpenConns(4)
+	sqlDB.SetMaxIdleConns(4)
 
 	// 数据库文件仅允许当前用户读写。
 	if err := os.Chmod(cfg.Storage.DBPath, 0o600); err != nil && !os.IsNotExist(err) {

@@ -5,9 +5,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -423,6 +425,12 @@ func pruneRemoteBackups(ctx context.Context, remote *remoteExec, target string, 
 	return len(strings.Split(out, "\n")), nil
 }
 
+// DialSSH 建立到目标服务器的 SSH 连接：凭据解析、认证与主机指纹校验复用现有 dial 逻辑。
+// 供终端/SFTP 等交互功能复用，调用方负责关闭连接。
+func (d *SSHDeployer) DialSSH(srv model.Server) (*ssh.Client, error) {
+	return d.dial(srv)
+}
+
 func (d *SSHDeployer) dial(srv model.Server) (*ssh.Client, error) {
 	credential, err := ResolveServerCredential(srv, d)
 	if err != nil {
@@ -597,6 +605,99 @@ func ResolveCredential(ref string) (string, error) {
 	default:
 		return "", fmt.Errorf("不支持的凭据引用 %q，请使用 env: 或 file: 前缀", ref)
 	}
+}
+
+// LocalSSHKey 中控机上可用于 SSH 认证的私钥候选（仅元数据，绝不包含私钥内容）。
+type LocalSSHKey struct {
+	Ref         string `json:"ref"`         // file:~/.ssh/id_ed25519
+	Path        string `json:"path"`        // /home/packrun/.ssh/id_ed25519
+	KeyType     string `json:"keyType"`     // ssh-ed25519
+	Fingerprint string `json:"fingerprint"` // SHA256:...
+	Usable      bool   `json:"usable"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// LocalSSHKeyScan 中控机 ~/.ssh 私钥扫描结果。
+type LocalSSHKeyScan struct {
+	Dir  string        `json:"dir"`
+	Keys []LocalSSHKey `json:"keys"`
+}
+
+// ScanLocalSSHKeys 扫描 packrund 运行账号的 ~/.ssh，返回可复用的私钥引用。
+// 只读取元数据（路径/算法/指纹），不返回私钥内容，也不接受调用方传入任意路径。
+func ScanLocalSSHKeys() (LocalSSHKeyScan, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return LocalSSHKeyScan{}, errors.New("无法确定 packrund 运行账号的 home 目录")
+	}
+	dir := filepath.Join(home, ".ssh")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return LocalSSHKeyScan{Dir: dir, Keys: []LocalSSHKey{}}, nil
+		}
+		return LocalSSHKeyScan{}, fmt.Errorf("读取 %s 失败: %w", dir, err)
+	}
+
+	skipNames := map[string]bool{
+		"authorized_keys": true, "config": true,
+		"known_hosts": true, "known_hosts.old": true,
+	}
+	keys := make([]LocalSSHKey, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasSuffix(name, ".pub") || skipNames[name] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		key := LocalSSHKey{Ref: "file:~/.ssh/" + name, Path: path}
+		signer, err := ssh.ParsePrivateKey(data)
+		if err != nil {
+			var pp *ssh.PassphraseMissingError
+			if errors.As(err, &pp) {
+				key.Usable = false
+				key.Reason = "私钥已加密（需要 passphrase），中控无交互流程无法使用"
+				keys = append(keys, key)
+			}
+			continue
+		}
+		pub := signer.PublicKey()
+		key.Usable = true
+		key.KeyType = pub.Type()
+		key.Fingerprint = ssh.FingerprintSHA256(pub)
+		keys = append(keys, key)
+	}
+
+	keyRank := func(t string) int {
+		switch t {
+		case "ssh-ed25519":
+			return 0
+		case "ssh-ecdsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+			return 1
+		case "ssh-rsa":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].Usable != keys[j].Usable {
+			return keys[i].Usable
+		}
+		if keyRank(keys[i].KeyType) != keyRank(keys[j].KeyType) {
+			return keyRank(keys[i].KeyType) < keyRank(keys[j].KeyType)
+		}
+		return keys[i].Path < keys[j].Path
+	})
+	return LocalSSHKeyScan{Dir: dir, Keys: keys}, nil
 }
 
 // ---------- 远程执行辅助 ----------
