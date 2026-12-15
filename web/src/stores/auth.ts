@@ -1,6 +1,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { authApi, type User } from '@/api'
+import { useWorkbenchStore } from './workbench'
 
 export const useAuthStore = defineStore('auth', () => {
   const token = ref(localStorage.getItem('packrun_token') || '')
@@ -28,6 +29,12 @@ export const useAuthStore = defineStore('auth', () => {
     token.value = ''
     user.value = null
     localStorage.removeItem('packrun_token')
+    // 登录态失效时一并清掉工作台里残留的上传/发布会话，避免切换账号后串状态
+    try {
+      useWorkbenchStore().reset()
+    } catch {
+      /* pinia 尚未就绪时忽略 */
+    }
   }
 
   return { token, user, isAdmin, isAuditor, canDeploy, displayName, login, fetchMe, logout }

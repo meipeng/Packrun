@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CaretBottom, CaretRight, Delete, EditPen, Folder, Plus, Setting, UploadFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
+import { useWorkbenchStore, type UploadTaskState } from '@/stores/workbench'
 import {
   directoryApi,
   MAX_PACKAGE_BYTES,
@@ -22,11 +23,23 @@ import {
 import { envMeta, formatDateTime, formatSize } from '@/utils/status'
 
 const auth = useAuthStore()
+const workbench = useWorkbenchStore()
 const isAdmin = computed(() => auth.user?.role === 'admin')
+
+const EMPTY_UPLOAD: UploadTaskState = { active: false, phase: '', pct: 0, retry: 0, error: '', package: null }
 
 // ---------- 数据 ----------
 const projects = ref<Project[]>([])
 const current = ref<Project | null>(null)
+
+// 上传/发布会话按项目存放在 workbench store 中，组件因路由切换卸载后状态仍保留：
+// 返回工作台时沿用上次选中的项目，并实时恢复上传进度、错误与发布结果。
+const currentState = computed(() => (current.value ? workbench.stateOf(current.value.id) : null))
+const staged = computed(() => currentState.value?.staged ?? null)
+const uploadState = computed<UploadTaskState>(() => currentState.value?.upload ?? EMPTY_UPLOAD)
+const publishing = computed(() => currentState.value?.publishing ?? false)
+const publishResult = computed(() => currentState.value?.publishResult ?? null)
+const publishError = computed(() => currentState.value?.publishError ?? '')
 
 // 顶层项目（没有上级）只作分组用途：不展示「项目设置」与上传/发布入口。
 // 层级判断与树形归属一致，以 parentId 为准（服务端同样只认 parentId；编辑弹窗里「不选上级」即顶层）。
@@ -70,15 +83,11 @@ const loading = ref(false)
 const selectedBatch = ref('')
 let watchedBatch = ''
 
-const staged = ref<{ mode: 'file'; file: File } | { mode: 'pkg'; pkg: Package } | null>(null)
-const uploadState = reactive({ active: false, phase: '' as '' | 'upload' | 'publish', pct: 0, retry: 0 })
-const publishResult = ref<{ batchNo: string; version: string } | null>(null)
-const publishError = ref('')
 const uploadLabel = computed(() => {
-  if (uploadState.phase === 'publish') return '校验通过，正在提交发布任务…'
-  if (uploadState.retry > 0) return `网络中断，正在第 ${uploadState.retry} 次自动重试…`
-  if (uploadState.pct >= 100) return '上传完成，正在校验文件格式并登记 SHA256…'
-  return `上传中 ${uploadState.pct}%`
+  if (uploadState.value.phase === 'publish') return '校验通过，正在提交发布任务…'
+  if (uploadState.value.retry > 0) return `网络中断，正在第 ${uploadState.value.retry} 次自动重试…`
+  if (uploadState.value.pct >= 100) return '上传完成，正在校验文件格式并登记 SHA256…'
+  return `上传中 ${uploadState.value.pct}%`
 })
 
 const dialog = reactive({
@@ -89,7 +98,6 @@ const dialog = reactive({
   publishVisible: false,
   saving: false,
   editing: false,
-  publishing: false,
   rollbacking: false,
   createForm: { name: '', description: '', scriptId: undefined as number | undefined, parentId: undefined as number | undefined },
   editForm: { id: 0, name: '', description: '', parentId: undefined as number | undefined },
@@ -201,16 +209,17 @@ async function loadProjects(keepSelection = true) {
   try {
     const list = await projectApi.list()
     projects.value = list
-    if (!keepSelection || !list.find((p) => p.id === current.value?.id)) {
-      current.value = list[0] || null
-    } else {
-      current.value = list.find((p) => p.id === current.value?.id) || null
-    }
+    // 返回工作台时优先恢复 store 中记住的上次选中项目；项目已删除/无权限时回退到列表首项。
+    const preferredId = keepSelection ? current.value?.id : workbench.selectedProjectId
+    const preferred = preferredId ? list.find((p) => p.id === preferredId) : undefined
+    current.value = preferred || list[0] || null
     if (current.value) {
+      workbench.setSelectedProject(current.value.id)
       await refreshHistory()
       if (history.value.some((h) => h.status === 'running')) startPolling()
       else stopPolling()
     } else {
+      workbench.setSelectedProject(null)
       history.value = []
     }
   } catch (e: any) {
@@ -237,6 +246,27 @@ async function loadPackages() {
 }
 
 watch(() => current.value?.id, () => void loadPackages())
+
+// 上传在后台完成（包括切换页面期间完成）后，若当前正停留在该项目则刷新最近上传列表。
+watch(
+  () => currentState.value?.upload.package?.id,
+  (pkgId) => {
+    if (pkgId) void loadPackages()
+  },
+)
+
+// 发布请求在后台成功（包括切换页面期间成功）后刷新发布历史并恢复批次轮询。
+watch(
+  () => currentState.value?.publishResult?.batchNo,
+  (batchNo, prev) => {
+    if (!batchNo || batchNo === prev) return
+    selectedBatch.value = ''
+    void refreshHistory().then(() => {
+      if (history.value.some((h) => h.status === 'running')) startPolling()
+      else stopPolling()
+    })
+  },
+)
 
 async function refreshHistory() {
   if (!current.value) return
@@ -285,11 +315,10 @@ function selectProject(p: Project) {
   if (p.id === current.value?.id) return
   stopPolling()
   watchedBatch = ''
-  publishResult.value = null
-  publishError.value = ''
   current.value = p
+  workbench.setSelectedProject(p.id)
   selectedBatch.value = ''
-  staged.value = null
+  // 选中状态按项目保存在 store 中：切换项目不会丢弃另一项目的待发布文件或上传进度。
   refreshHistory().then(() => {
     if (history.value.some((h) => h.status === 'running')) startPolling()
   })
@@ -471,6 +500,7 @@ async function removeProjectNode(p: Project) {
     await projectApi.remove(p.id)
     ElMessage.success('项目已删除')
     dialog.settingsVisible = false
+    workbench.dropProject(p.id)
     if (current.value?.id === p.id) history.value = []
     await loadProjects(true)
   } catch (e: any) {
@@ -486,7 +516,7 @@ async function removeProject() {
 // ---------- 部署空间 ----------
 function onFileChange(file: any) {
   const raw: File | undefined = file?.raw
-  if (!raw) return
+  if (!raw || !current.value) return
   const name = raw.name.toLowerCase()
   if (!name.endsWith('.zip') && !name.endsWith('.jar')) {
     ElMessage.error('仅支持 .zip 与 .jar')
@@ -496,17 +526,20 @@ function onFileChange(file: any) {
     ElMessage.error('单包不得超过 512MB')
     return
   }
-  publishError.value = ''
-  staged.value = { mode: 'file', file: raw }
+  if (!workbench.stageFile(current.value.id, raw)) {
+    ElMessage.warning('当前有上传/发布任务进行中，请稍候再选择文件')
+  }
 }
 
 function pickRecent(pkg: Package) {
-  publishError.value = ''
-  staged.value = { mode: 'pkg', pkg }
+  if (!current.value) return
+  if (!workbench.stagePackage(current.value.id, pkg)) return
 }
 
 async function clearStaged() {
-  if (!staged.value) return
+  const p = current.value
+  if (!p || !staged.value) return
+  if (publishing.value) return
   // 本地上传前选中的文件仅需取消选择；已登记的历史包则连记录与仓库文件一起移除。
   if (staged.value.mode === 'pkg') {
     const pkg = staged.value.pkg
@@ -522,15 +555,15 @@ async function clearStaged() {
     }
     try {
       await packageApi.remove(pkg.id)
-      packages.value = packages.value.filter((p) => p.id !== pkg.id)
-      staged.value = null
+      packages.value = packages.value.filter((x) => x.id !== pkg.id)
+      workbench.clearStaged(p.id)
       ElMessage.success('安装包已移除')
     } catch (e: any) {
       ElMessage.error(e.message)
     }
     return
   }
-  staged.value = null
+  workbench.clearStaged(p.id)
 }
 
 function dayKey(d: Date) {
@@ -589,26 +622,29 @@ const dirSummary = computed(() => {
 function clickPublish() {
   const p = current.value
   if (!p) return
-  publishError.value = ''
-  publishResult.value = null
+  if (publishing.value) return
+  workbench.clearFeedback(p.id)
   if (!staged.value) {
-    publishError.value = '请先拖入或点选发布包'
-    ElMessage.warning(publishError.value)
+    const message = '请先拖入或点选发布包'
+    workbench.setPublishError(p.id, message)
+    ElMessage.warning(message)
     return
   }
   if (!p.dirs.length) {
-    publishError.value = '该项目尚未绑定更新目录'
-    ElMessage.warning(publishError.value)
+    const message = '该项目尚未绑定更新目录'
+    workbench.setPublishError(p.id, message)
+    ElMessage.warning(message)
     return
   }
   if (history.value.some((h) => h.status === 'running')) {
-    publishError.value = '该项目仍有发布任务进行中，请等待完成或取消后再试'
-    ElMessage.warning(publishError.value)
+    const message = '该项目仍有发布任务进行中，请等待完成或取消后再试'
+    workbench.setPublishError(p.id, message)
+    ElMessage.warning(message)
     return
   }
   dialog.otp = ''
   if (hasProd.value) dialog.publishVisible = true
-  else doPublish()
+  else void doPublish()
 }
 
 async function doPublish() {
@@ -618,55 +654,13 @@ async function doPublish() {
     ElMessage.warning('生产环境需要输入 6 位动态口令')
     return
   }
-  dialog.publishing = true
-  publishError.value = ''
-  publishResult.value = null
-  uploadState.active = false
-  uploadState.phase = ''
-  uploadState.pct = 0
-  try {
-    let packageId: number
-    if (staged.value.mode === 'file') {
-      uploadState.active = true
-      uploadState.phase = 'upload'
-      uploadState.retry = 0
-      const pkg = await packageApi.upload(
-        staged.value.file,
-        (pct) => (uploadState.pct = pct),
-        { projectId: p.id, onRetry: (attempt) => (uploadState.retry = attempt) },
-      )
-      uploadState.retry = 0
-      packages.value.unshift(pkg)
-      packageId = pkg.id
-    } else {
-      packageId = staged.value.pkg.id
-    }
-    uploadState.active = true
-    uploadState.phase = 'publish'
-    uploadState.pct = 100
-    const res = await projectApi.publish(p.id, {
-      packageId,
-      preScriptId: publishPreScriptId.value ?? 0,
-      scriptId: publishScriptId.value ?? 0,
-      otp: dialog.otp || undefined,
-    })
-    publishResult.value = { batchNo: res.batchNo, version: res.version }
-    ElMessage.success(`发布任务已受理：批次 ${res.batchNo}`)
-    dialog.publishVisible = false
-    staged.value = null
-    selectedBatch.value = ''
-    await refreshHistory()
-    startPolling()
-  } catch (e: any) {
-    publishError.value = e.message
-    ElMessage.error(e.message)
-  } finally {
-    dialog.publishing = false
-    uploadState.active = false
-    uploadState.phase = ''
-    uploadState.pct = 0
-    uploadState.retry = 0
-  }
+  // 上传与发布流程完全托管在 store：页面卸载不会中断，已成功的上传记录可被重试复用。
+  const outcome = await workbench.publishProject(p.id, {
+    preScriptId: publishPreScriptId.value,
+    scriptId: publishScriptId.value,
+    otp: dialog.otp || undefined,
+  })
+  if (outcome.ok && dialog.publishVisible) dialog.publishVisible = false
 }
 
 // ---------- 历史与回滚 ----------
@@ -715,6 +709,10 @@ async function doRollback() {
 const dirLabel = (d: Directory) => {
   const s = servers.value.find((x) => x.id === d.serverId)
   return s ? `${s.name} · ${s.env} · ${d.path}` : d.path
+}
+
+function closePublishResult() {
+  if (current.value) workbench.clearPublishResult(current.value.id)
 }
 </script>
 
@@ -848,7 +846,7 @@ const dirLabel = (d: Directory) => {
           <h3 class="card-title">部署空间</h3>
           <div class="card-sub">把发布包拖入下方区域，或从最近上传中选择</div>
 
-          <el-upload drag :auto-upload="false" :show-file-list="false" :on-change="onFileChange" accept=".zip,.jar" class="uploader" :disabled="!current.dirs.length || dialog.publishing">
+          <el-upload drag :auto-upload="false" :show-file-list="false" :on-change="onFileChange" accept=".zip,.jar" class="uploader" :disabled="!current.dirs.length || publishing">
             <el-icon class="upload-icon"><UploadFilled /></el-icon>
             <div class="upload-text">拖拽 zip / jar 到此处，或点击选择文件</div>
             <div class="upload-hint">单包上限 512MB；支持断点续传与相同文件秒传</div>
@@ -867,7 +865,7 @@ const dirLabel = (d: Directory) => {
                   v-for="p in g.items"
                   :key="p.id"
                   class="pkg-item"
-                  :class="{ active: staged?.mode === 'pkg' && staged.pkg.id === p.id }"
+                  :class="{ active: staged?.mode === 'pkg' && staged.pkg.id === p.id, disabled: publishing }"
                   @click="pickRecent(p)"
                 >
                   <el-tag size="small" effect="plain">{{ p.kind.toUpperCase() }}</el-tag>
@@ -885,7 +883,14 @@ const dirLabel = (d: Directory) => {
             <div class="staged-main">
               <div class="staged-name">
                 <span>{{ stagedText }}</span>
-                <el-tag v-if="!uploadState.active" size="small" type="info" effect="light">待发布</el-tag>
+                <el-tag
+                  v-if="!uploadState.active"
+                  size="small"
+                  :type="uploadState.error ? 'danger' : uploadState.package ? 'success' : 'info'"
+                  effect="light"
+                >
+                  {{ uploadState.error ? '上传失败' : uploadState.package ? '已上传' : '待发布' }}
+                </el-tag>
               </div>
               <div class="staged-progress" v-if="uploadState.active">
                 <el-progress
@@ -900,11 +905,16 @@ const dirLabel = (d: Directory) => {
                 {{
                   staged.mode === 'pkg'
                     ? `已选择历史安装包 · SHA256 ${staged.pkg.sha256.slice(0, 24)}…，发布时目标机再次校验`
-                    : '待上传 · 点击发布后校验文件格式并登记 SHA256'
+                    : uploadState.package
+                      ? `上传已完成 · SHA256 ${uploadState.package.sha256.slice(0, 24)}…，重试发布时不会重复上传`
+                      : uploadState.error
+                        ? '上传失败 · 点击重试可复用已上传分片继续传输'
+                        : '待上传 · 点击发布后校验文件格式并登记 SHA256'
                 }}
               </div>
             </div>
-            <el-button link type="danger" :disabled="dialog.publishing" @click="clearStaged">移除</el-button>
+            <el-button v-if="publishError && !uploadState.active" link type="primary" @click="clickPublish">重试</el-button>
+            <el-button link type="danger" :disabled="publishing" @click="clearStaged">移除</el-button>
           </div>
 
           <div class="script-pick">
@@ -925,7 +935,7 @@ const dirLabel = (d: Directory) => {
 
           <div class="pub-bar">
             <span class="pub-summary">{{ dirSummary }}</span>
-            <el-button type="primary" :disabled="!staged || !current.dirs.length" :loading="dialog.publishing" @click="clickPublish">发布项目</el-button>
+            <el-button type="primary" :disabled="!staged || !current.dirs.length || publishing" :loading="publishing" @click="clickPublish">发布项目</el-button>
           </div>
 
           <el-alert
@@ -934,7 +944,7 @@ const dirLabel = (d: Directory) => {
             :closable="false"
             show-icon
             class="publish-alert"
-            :title="`发布失败：${publishError}`"
+            :title="`${uploadState.error ? '上传失败' : '发布失败'}：${publishError}`"
           />
 
           <el-alert
@@ -943,7 +953,7 @@ const dirLabel = (d: Directory) => {
             :closable="true"
             show-icon
             class="publish-alert"
-            @close="publishResult = null"
+            @close="closePublishResult"
           >
             <template #title>发布任务已受理</template>
             <div class="publish-result-line">
@@ -1130,7 +1140,7 @@ const dirLabel = (d: Directory) => {
       <el-input v-model="dialog.otp" maxlength="6" placeholder="6 位动态口令" class="otp-input" />
       <template #footer>
         <el-button @click="dialog.publishVisible = false">取消</el-button>
-        <el-button type="primary" :loading="dialog.publishing" @click="doPublish">确认发布</el-button>
+        <el-button type="primary" :loading="publishing" @click="doPublish">确认发布</el-button>
       </template>
     </el-dialog>
 
@@ -1559,6 +1569,11 @@ const dirLabel = (d: Directory) => {
 
 .pkg-item:hover {
   background: #f7f9fd;
+}
+
+.pkg-item.disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .pkg-item.active {

@@ -406,7 +406,7 @@ const UPLOAD_TIMEOUT = 15 * 60 * 1000
 const CHUNK_ATTEMPTS = 2
 
 /** 生成本次上传的幂等令牌：同一文件的自动重试携带同一令牌，服务端按令牌恢复会话或返回原记录 */
-function newUploadToken(): string {
+export function newUploadToken(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID()
   }
@@ -517,10 +517,18 @@ export const packageApi = {
   upload: async (
     file: File,
     onProgress?: (pct: number) => void,
-    options?: { projectId?: number; retries?: number; onRetry?: (attempt: number) => void },
+    options?: {
+      projectId?: number
+      retries?: number
+      onRetry?: (attempt: number) => void
+      /** 调用方持有的稳定幂等令牌；同一文件手动重试时复用，服务端据此续传分片并去重登记 */
+      token?: string
+      /** 失败时保留服务端上传会话，供用户稍后用同一令牌断点续传（默认失败即清理） */
+      keepSessionOnError?: boolean
+    },
   ): Promise<Package> => {
     const retries = options?.retries ?? 2
-    const token = newUploadToken()
+    const token = options?.token || newUploadToken()
 
     let sha256 = ''
     try {
@@ -555,7 +563,7 @@ export const packageApi = {
       } catch (e: any) {
         const sessionLost = e?.status === 404 || e?.status === 409
         if (attempt >= retries || (!e?.retryable && !sessionLost)) {
-          if (uploadId) {
+          if (uploadId && !options?.keepSessionOnError) {
             void post(
               `/packages/uploads/${uploadId}/abort`,
               {},

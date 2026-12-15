@@ -299,7 +299,7 @@ onMounted(async () => {
         <el-table-column label="修改时间" width="180">
           <template #default="{ row }">{{ fmtTime(row.modTime) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="170">
+        <el-table-column label="操作" width="200" class-name="nowrap-col">
           <template #default="{ row }">
             <el-button v-if="!row.isDir" link type="primary" :icon="Download" @click="download(row)">下载</el-button>
             <el-button link type="primary" @click="rename(row)">重命名</el-button>
@@ -382,6 +382,10 @@ onMounted(async () => {
 
 .files-table {
   padding: 6px 8px;
+}
+
+.files-table :deep(.nowrap-col .cell) {
+  white-space: nowrap;
 }
 
 .file-name {

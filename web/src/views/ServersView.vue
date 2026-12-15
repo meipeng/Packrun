@@ -634,11 +634,13 @@ onMounted(() => load())
           </template>
         </el-table-column>
         <el-table-column prop="remark" label="备注" min-width="80" show-overflow-tooltip />
-        <el-table-column label="操作" width="250">
+        <el-table-column label="操作" width="330">
           <template #default="{ row }">
             <el-button link type="primary" @click="probe(row)">检测</el-button>
             <el-button link type="primary" @click="openHostKey(row)">指纹</el-button>
             <el-button link type="primary" @click="openDirs(row)">目录</el-button>
+            <el-button v-if="auth.canDeploy" link type="primary" @click="router.push(`/servers/${row.id}/files`)">文件</el-button>
+            <el-button v-if="auth.canDeploy" link type="primary" @click="router.push(`/servers/${row.id}/terminal`)">终端</el-button>
             <el-button v-if="auth.isAdmin" link type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button v-if="auth.isAdmin" link type="danger" @click="remove(row)">删除</el-button>
           </template>
