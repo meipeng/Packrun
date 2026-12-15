@@ -292,7 +292,7 @@ func (c *Config) Validate() error {
 	}
 
 	if c.Server.Mode == "debug" {
-		// 默认口令与默认密钥只适合本机调试，禁止对外监听。
+		// 默认口令与默认密钥只适合调试：允许回环或 0.0.0.0 直连，禁止绑定具体非回环地址。
 		if err := requireLoopbackAddr(c.Server.Addr); err != nil {
 			return err
 		}
@@ -348,20 +348,25 @@ func isHTTPURL(raw string) bool {
 	return strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://")
 }
 
-// requireLoopbackAddr 校验监听地址只绑定本机回环（localhost / 127.0.0.0/8 / ::1）。
+// requireLoopbackAddr 校验 debug 模式监听地址只绑定本机回环（localhost / 127.0.0.0/8 / ::1）
+// 或所有网卡（0.0.0.0 / ::，允许从其它主机直连）；禁止绑定具体非回环地址。
 func requireLoopbackAddr(addr string) error {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil {
 		return fmt.Errorf("server.addr 格式非法：%q", addr)
 	}
 	if host == "" {
-		return fmt.Errorf("debug 模式禁止监听所有网卡（%q），请改为 127.0.0.1:9000，或以非 debug 模式启动", addr)
+		return fmt.Errorf("debug 模式禁止省略监听地址（%q），请显式指定 0.0.0.0:9000 或 127.0.0.1:9000", addr)
 	}
 	if strings.EqualFold(host, "localhost") {
 		return nil
 	}
-	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("debug 模式 server.addr 必须绑定回环地址（如 127.0.0.1:9000），当前为 %q；确需对外监听请以非 debug 模式启动", addr)
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("debug 模式 server.addr 必须是合法 IP（如 127.0.0.1:9000 或 0.0.0.0:9000），当前为 %q", addr)
+	}
+	if !ip.IsLoopback() && !ip.IsUnspecified() {
+		return fmt.Errorf("debug 模式 server.addr 只允许回环（127.0.0.1）或所有网卡（0.0.0.0），当前为 %q；绑定具体网卡请以非 debug 模式启动", addr)
 	}
 	return nil
 }

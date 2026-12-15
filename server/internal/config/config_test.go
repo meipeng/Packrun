@@ -35,14 +35,19 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
-			name: "debug 模式拒绝监听所有网卡",
+			name: "debug 模式允许监听所有网卡（0.0.0.0）",
 			mutate: func(c *Config) {
 				c.Server.Addr = "0.0.0.0:9000"
 			},
-			wantErr: true,
 		},
 		{
-			name: "debug 模式拒绝非回环地址",
+			name: "debug 模式允许 IPv6 所有网卡（::）",
+			mutate: func(c *Config) {
+				c.Server.Addr = "[::]:9000"
+			},
+		},
+		{
+			name: "debug 模式拒绝绑定具体非回环地址",
 			mutate: func(c *Config) {
 				c.Server.Addr = "192.168.1.10:9000"
 			},
