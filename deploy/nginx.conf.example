@@ -1,7 +1,7 @@
-# 公网入口：Nginx 终止 TLS，反代到 frps 暴露的本地端口
+# 公网入口：Nginx 终止 TLS，反代到 SSH 反向隧道在本机暴露的端口
 # 放置位置：公网跳板机 /etc/nginx/conf.d/packrun.conf
 #
-# 安全前提：frps 的 proxyBindAddr 已固定为 127.0.0.1，18080 只监听回环，
+# 安全前提：sshd 对隧道账号的 PermitListen 已锁定为 127.0.0.1:18080，只监听回环，
 # 且只能由本机 Nginx 访问，严禁对公网开放（防火墙只放行 80/443）。
 
 # 本文件放在 /etc/nginx/conf.d/ 下，Nginx 默认会把 conf.d 内文件 include 到 http {} 中；
@@ -81,7 +81,7 @@ server {
     }
 
     location / {
-        # frps 为 frpc 分配的 remotePort；仅监听回环，由本机 Nginx 反代
+        # SSH 反向隧道在跳板机回环上的监听端口（PermitListen 127.0.0.1:18080）；仅本机 Nginx 可访问
         proxy_pass http://127.0.0.1:18080;
 
         proxy_http_version 1.1;

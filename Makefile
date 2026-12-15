@@ -38,7 +38,7 @@ package: web sync-web
 		$(GO_ENV) "$(GO)" build -trimpath -ldflags "$(LDFLAGS)" -o "$(CURDIR)/$(PKG_DIR)/server/bin/packrund" ./cmd/packrund
 	cp server/configs/config.yaml "$(PKG_DIR)/server/configs/"
 	cp start.sh "$(PKG_DIR)/"
-	cp deploy/nginx.conf.example deploy/frps.toml deploy/frpc.toml "$(PKG_DIR)/deploy/"
+	cp deploy/nginx.conf.example deploy/sshd-tunnel.conf.example deploy/packrun-tunnel.service "$(PKG_DIR)/deploy/"
 	tar -C dist -czf "dist/$(PKG_NAME).tar.gz" "$(PKG_NAME)"
 	@echo "部署包: dist/$(PKG_NAME).tar.gz"
 

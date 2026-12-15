@@ -387,7 +387,7 @@ onMounted(loadBase)
 
         <div class="flow">
           <div class="flow-title">执行链路</div>
-          <div class="flow-body pr-mono">NG → frp → 中控 → SSH → 目标机</div>
+          <div class="flow-body pr-mono">NG → SSH 隧道 → 中控 → SSH → 目标机</div>
         </div>
       </aside>
     </div>

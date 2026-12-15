@@ -1,13 +1,13 @@
 # Packrun
 
-自建 Go 上传部署服务 + frp 外网访问。中控机纳管多台业务服务器，浏览器端完成
+自建 Go 上传部署服务 + SSH 反向隧道外网访问。中控机纳管多台业务服务器，浏览器端完成
 「选服务器 → 选目录 → 上传 zip/jar → 绑定脚本 → 执行 → 看回执」的完整链路。
 
 <p align="center">
-  <img src="docs/images/architecture.svg" alt="Packrun 架构链路：浏览器经 Nginx 与 frp 到 Go 中控服务，再通过 SSH 部署到业务服务器" width="100%">
+  <img src="docs/images/architecture.svg" alt="Packrun 架构链路：浏览器经 Nginx 与 SSH 隧道到 Go 中控服务，再通过 SSH 部署到业务服务器" width="100%">
 </p>
 
-> 图片为链路示意；Nginx 与 frp 按需启用，直连内网时可以直接访问中控机 `:9000/packrun/`。
+> 图片为链路示意；Nginx 与 SSH 隧道按需启用，直连内网时可以直接访问中控机 `:9000/packrun/`。
 
 ## 目录
 
@@ -24,7 +24,7 @@ server/            Go 中控服务
     api/           路由与处理器
     webui/         内嵌前端构建产物（make build 自动同步）
 web/               Vue 3 + Vite + Element Plus 控制台
-deploy/            Nginx 与 frp 配置样例
+deploy/            Nginx 与 SSH 隧道配置样例
 docs/              设计文档
 Makefile           单包构建入口
 start.sh           启动脚本（后台运行/停止、监听地址、子路径、Nginx 配置生成）
@@ -36,14 +36,14 @@ start.sh           启动脚本（后台运行/停止、监听地址、子路径
 |---|---|
 | [docs/wiki/README.md](docs/wiki/README.md) | Code Wiki：项目概览、系统架构、后端模块、数据模型、API、执行引擎、认证安全、前端、运维与测试 |
 | [docs/02-技术选型与客户端设计.md](docs/02-技术选型与客户端设计.md) | 架构定稿、框架选型、页面与接口约定 |
-| [docs/03-部署与使用手册.md](docs/03-部署与使用手册.md) | 生产部署（构建 / systemd / Nginx / frp / 备份升级）、使用手册、已知限制与排查 |
+| [docs/03-部署与使用手册.md](docs/03-部署与使用手册.md) | 生产部署（构建 / systemd / Nginx / SSH 隧道 / 备份升级）、使用手册、已知限制与排查 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | 路线图：里程碑（M1 可靠性收口 / M2 执行引擎 / M3 平台化）、验收标准、维护约定 |
 
 ## 快速上手：第一次发布
 
 下面按控制台里真实的菜单和按钮走一遍。前置条件：中控服务已启动，浏览器能打开
-`http://127.0.0.1:9000/packrun/`（默认只监听回环；需从其它主机直连时，改用 `release`
-模式并把 `server.addr` 设为 `0.0.0.0:9000`。部署在域名根路径时去掉 `/packrun`）。
+`http://127.0.0.1:9000/packrun/`（`configs/config.yaml` 默认监听 `0.0.0.0:9000`，其它主机
+可直连；`debug` 模式仅允许 `127.0.0.1` / `0.0.0.0`。部署在域名根路径时去掉 `/packrun`）。
 想先无风险试跑，启动前设 `PACKRUN_DEPLOY_MODE=local`，包会落到 `data/sandbox/` 而不连真实服务器。
 
 <p align="center">
@@ -170,11 +170,11 @@ PKG_GOARCH=arm64 make package   # ARM 服务器
 `deploy/` 样例配置，解压后即可按下方步骤启动。
 
 把 `server/bin/packrund` 与 `configs/config.yaml` 拷到中控机，用 systemd 只托管这一个
-进程即可。默认监听 `127.0.0.1:9000`、部署在 `/packrun` 子路径，本机访问
-`http://127.0.0.1:9000/packrun/`；需从其它主机直连时，改用 `release` 模式并把
-`server.addr` 设为 `0.0.0.0:9000`，同时用防火墙或安全组限制来源，并按实际拓扑调整
-`server.trusted_proxies`。`debug` 模式禁止监听非回环地址。
-Nginx / frp 仅在需要 HTTPS 域名、公网穿透或独立限流时保留（见部署手册 §7、§8）。
+进程即可。`configs/config.yaml` 默认监听 `0.0.0.0:9000`、部署在 `/packrun` 子路径，本机访问
+`http://127.0.0.1:9000/packrun/`，其它主机可直连；生产对外建议改用 `release` 模式，并
+用防火墙或安全组限制来源，按实际拓扑调整 `server.trusted_proxies`。
+`debug` 模式仅允许 `127.0.0.1` / `0.0.0.0`。
+Nginx / SSH 反向隧道仅在需要 HTTPS 域名、公网穿透或独立限流时保留（见部署手册 §7、§8）。
 
 仓库根目录的 `start.sh` 可直接改配置后启动：
 
@@ -257,8 +257,8 @@ export PACKRUN_DEPLOY_MODE=ssh
   否则服务拒绝启动；`config.yaml` 中的 dev 占位值只用于本地调试。
 - `auditor` 演示账号（`Audit@12345`）仅在 `debug` 模式首次初始化时创建；
   已有环境请删除该账号，或改密并绑定 TOTP 后再使用。
-- 真实 IP 依赖 `server.trusted_proxies`：仅当 Nginx / frpc 与中控同机且 18080
-  未对公网开放时才保留回环地址；否则客户端可伪造 `X-Forwarded-For` 绕过登录锁定
+- 真实 IP 依赖 `server.trusted_proxies`：仅当 Nginx / SSH 隧道与中控同机且 18080
+  仅绑定跳板机回环时才保留回环地址；否则客户端可伪造 `X-Forwarded-For` 绕过登录锁定
   与审计 IP 记录，此时应清空该列表。
 - 资源上限：单包 200MB（与 Nginx `client_max_body_size` 一致）；包仓库总容量
   由 `storage.max_total_mb` 限制（样例 20480MB）；单用户排队/执行中的任务数由
@@ -274,10 +274,11 @@ export PACKRUN_DEPLOY_MODE=ssh
   文件写操作均写 `audit_logs`（`terminal.open/close`、`file.*`）。
 - 反向代理需透传 WebSocket：`deploy/nginx.conf.example` 已含 `map $http_upgrade
   $connection_upgrade` 与 `Upgrade/Connection` 头，`./start.sh --print-nginx` 输出同步。
-- 默认只监听 `127.0.0.1:9000`，且 `debug` 模式禁止监听非回环地址；需从其它主机直连时，
-  改用 `release` 模式并把 `server.addr` 设为 `0.0.0.0:9000`，同时用防火墙或安全组限制来源；
-  经 Nginx / frp 反代时保持回环监听，frps `proxyBindAddr = "127.0.0.1"`
-  使 18080 仅监听本机，公网仅经 Nginx 的 443 进入；Nginx 侧启用 TLS 1.2/1.3、
+- `configs/config.yaml` 默认监听 `0.0.0.0:9000`（其它主机可直连）；`debug` 模式仅允许
+  `127.0.0.1` / `0.0.0.0`，绑定具体网卡或生产对外建议改用 `release` 模式，
+  同时用防火墙或安全组限制来源；
+  经 Nginx / SSH 反向隧道反代时保持回环监听，隧道监听由 sshd `PermitListen`
+  限定在跳板机 `127.0.0.1:18080`，公网仅经 Nginx 的 443 进入；Nginx 侧启用 TLS 1.2/1.3、
   HSTS 与基础安全头，并对登录接口单独限流。
 - 依赖漏洞复跑：
 
@@ -296,7 +297,7 @@ export PACKRUN_DEPLOY_MODE=ssh
 
 ```yaml
 server:
-  addr: 127.0.0.1:9000  # 默认只监听回环；debug 模式禁止非回环，直连需 release 模式
+  addr: 0.0.0.0:9000    # 监听所有网卡（其它主机可直连）；debug 仅允许 127.0.0.1 / 0.0.0.0
   trusted_proxies:      # 仅同机回环代理可信任，否则清空
     - 127.0.0.1/32
     - ::1/128
@@ -348,11 +349,11 @@ deploy:
    并把 `server.mode` 改为 `release`；缺少任一变量服务会拒绝启动。
 2. 首次部署后立即修改 admin 口令并绑定动态口令；删除或改密 `auditor` 演示账号
    （该账号只在 `debug` 模式创建）。
-3. 确认 `server.trusted_proxies` 与实际代理拓扑一致：仅同机 Nginx / frpc 时保留
+3. 确认 `server.trusted_proxies` 与实际代理拓扑一致：仅同机 Nginx / SSH 隧道时保留
    回环地址，否则清空，避免伪造 `X-Forwarded-For`。
 4. 使用 Nginx / 负载均衡时：`client_max_body_size 210m`（给 multipart 边界留余量），
    并启用 TLS 1.2/1.3、HSTS、CSP 与基础安全头；登录接口使用独立限流区域。
-5. 使用 frp 时只暴露必要端口，`proxyBindAddr` 保持回环，18080 只允许 Nginx 访问，
-   管理面与 18080 均不得对公网开放。
+5. 使用 SSH 反向隧道时只暴露必要端口，隧道监听保持回环（`PermitListen`），
+   18080 只允许 Nginx 访问，管理面与 18080 均不得对公网开放。
 6. 中控机 `data/`（SQLite、包仓库）纳入备份；升级依赖后复跑 `govulncheck`
    与 `pnpm audit --prod`。

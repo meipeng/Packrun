@@ -76,7 +76,7 @@ async function submit() {
         <li><span>03</span>全链路任务号与审计留痕</li>
       </ul>
       <div class="chain">
-        <code>外网 → Nginx → frp → Go 中控 → SSH → 业务机</code>
+        <code>外网 → Nginx → SSH 隧道 → Go 中控 → SSH → 业务机</code>
       </div>
     </section>
 

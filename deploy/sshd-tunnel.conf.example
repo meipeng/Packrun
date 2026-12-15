@@ -1,0 +1,22 @@
+# SSH 反向隧道：跳板机 sshd 对隧道专用账号的收紧配置
+# 放置位置：/etc/ssh/sshd_config.d/packrun-tunnel.conf（主配置已 Include sshd_config.d/*.conf）
+# 与中控机的 deploy/packrun-tunnel.service 配套使用。修改后 systemctl reload sshd。
+#
+# 账号与密钥准备（在跳板机执行）：
+#   useradd -r -m -s /usr/sbin/nologin packrun-tunnel
+#   mkdir -m 0700 -p ~packrun-tunnel/.ssh
+#   # 中控机生成专用密钥：ssh-keygen -t ed25519 -f packrun-tunnel_ed25519 -N ""
+#   # 公钥写入 authorized_keys，加 restrict 前缀仅保留端口转发能力：
+#   #   restrict,port-forwarding ssh-ed25519 AAAA... packrun-tunnel
+#   chown -R packrun-tunnel:packrun-tunnel ~packrun-tunnel/.ssh
+
+Match User packrun-tunnel
+    PasswordAuthentication no
+    PubkeyAuthentication yes
+    # 只允许反向转发（-R），禁止正向转发、动态代理、pty 与 X11
+    AllowTcpForwarding no
+    PermitOpen none
+    PermitTTY no
+    X11Forwarding no
+    # 隧道监听锁定在跳板机回环，仅供本机 Nginx 反代，严禁对公网开放
+    PermitListen 127.0.0.1:18080

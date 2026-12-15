@@ -1,0 +1,36 @@
+# SSH 反向隧道：中控机主动连公网跳板机，把外部流量带回 packrund
+# 放置位置：/etc/systemd/system/packrun-tunnel.service
+# 链路：浏览器 → 跳板机 Nginx:443 → 127.0.0.1:18080 → sshd → 隧道 → 本机 ssh 客户端 → 127.0.0.1:9000 packrund
+#
+# 前置：
+#   apt install autossh    # 或 yum / dnf install autossh
+#   专用私钥放到 IdentityFile 指向的路径，属主与权限 600 对齐运行账号
+#   跳板机侧账号与 sshd 配置见 deploy/sshd-tunnel.conf.example
+# 验证（跳板机上）：curl -fsS http://127.0.0.1:18080/healthz  期望 {"status":"ok"}
+
+[Unit]
+Description=Packrun SSH 反向隧道（中控 -> 公网跳板机）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=packrun
+Group=packrun
+# 0 = 不用 autossh 自身监控端口，纯靠 ServerAlive 探活与 systemd 重启
+Environment=AUTOSSH_GATETIME=0
+ExecStart=/usr/bin/autossh -M 0 -N \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -o ExitOnForwardFailure=yes \
+    -o StrictHostKeyChecking=yes \
+    -o IdentityFile=/opt/packrun/.ssh/packrun-tunnel_ed25519 \
+    -R 127.0.0.1:18080:127.0.0.1:9000 \
+    packrun-tunnel@jump.example.com
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
