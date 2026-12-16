@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CaretBottom, CaretRight, Delete, EditPen, Folder, Plus, Setting, UploadFilled } from '@element-plus/icons-vue'
+import { CaretBottom, CaretRight, Check, Close, Delete, EditPen, Folder, Loading, Plus, Setting, UploadFilled } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkbenchStore, type UploadTaskState } from '@/stores/workbench'
 import {
@@ -16,6 +16,7 @@ import {
   type Package,
   type Project,
   type ProjectHistoryItem,
+  type ProjectTaskBrief,
   type Script,
   type Server,
   type User,
@@ -129,6 +130,200 @@ watch(
     publishPreScriptId.value = undefined
   },
 )
+
+// ---------- 执行步骤 ----------
+// 节点状态统一枚举：pending 等待 / running 进行中 / success 完成 / failed 失败 / canceled 取消 / skipped 跳过
+type FlowState = 'pending' | 'running' | 'success' | 'failed' | 'canceled' | 'skipped'
+
+interface FlowNode {
+  key: string
+  label: string
+  detail: string
+  state: FlowState
+}
+
+interface TaskFlowNode {
+  key: string
+  label: string
+  title: string
+  state: FlowState
+}
+
+// 与后端任务 stage 一一对应，顺序即执行顺序（queued 表示尚未开始，done 表示全部收尾）
+const STAGE_SEQ = ['queued', 'prepare', 'precheck', 'backup', 'upload', 'verify', 'unpack', 'script', 'done']
+const STAGE_LABEL: Record<string, string> = {
+  queued: '排队中',
+  prepare: '准备部署目录',
+  precheck: '执行前置校验',
+  backup: '备份现有版本',
+  upload: '上传安装包',
+  verify: '校验安装包',
+  unpack: '解包与替换',
+  script: '执行部署脚本',
+  done: '收尾完成',
+}
+
+function stageIdx(stage: string) {
+  const i = STAGE_SEQ.indexOf(stage)
+  return i < 0 ? 0 : i
+}
+
+const runningBatch = computed(() => history.value.find((h) => h.status === 'running') || null)
+
+// 当前流程关联的批次：发布刚受理时按 batchNo 精确关联；未选新包时回放进行中批次。
+// 新选文件待上传时不沿用历史批次，避免老批次的完成态污染当前上传节点。
+const flowBatch = computed(() => {
+  const batchNo = publishResult.value?.batchNo
+  if (batchNo) return history.value.find((h) => h.batchNo === batchNo) || null
+  if (!staged.value && !publishing.value) return runningBatch.value
+  return null
+})
+
+const flowVisible = computed(
+  () => !!staged.value || publishing.value || uploadState.value.active || !!publishResult.value || !!runningBatch.value,
+)
+
+// 批次内多目录并行时：任一任务失败即按失败展示；运行中取进度最低的未完成任务代表整体阶段
+const flowBatchProgress = computed(() => {
+  const b = flowBatch.value
+  if (!b) return { status: '', stage: '' }
+  const failed = b.tasks.find((t) => t.status === 'failed')
+  if (failed) return { status: 'failed', stage: failed.stage }
+  if (b.status === 'success') return { status: 'success', stage: 'done' }
+  const unfinished = b.tasks.filter((t) => !['success', 'failed', 'canceled'].includes(t.status))
+  if (!unfinished.length) return { status: 'canceled', stage: b.tasks[0]?.stage || 'queued' }
+  const current = [...unfinished].sort((a, x) => a.progress - x.progress)[0]
+  return { status: 'running', stage: current.stage || 'queued' }
+})
+
+// 脚本节点以批次任务固化快照为准（避免发布后改选脚本导致节点失真）；尚未受理时取当前下拉选择
+const flowScripts = computed(() => {
+  const task = flowBatch.value?.tasks[0]
+  if (task && (task.preScriptName !== undefined || task.scriptName !== undefined)) {
+    return {
+      hasPre: !!task.preScriptName,
+      hasPost: !!task.scriptName,
+      preName: task.preScriptName || '',
+      postName: task.scriptName || '',
+    }
+  }
+  return {
+    hasPre: !!publishPreScriptId.value,
+    hasPost: !!publishScriptId.value,
+    preName: publishPreScriptName.value,
+    postName: publishScriptName.value,
+  }
+})
+
+// 根据批次当前 stage 推导阶段节点状态
+function stageFlowNode(
+  key: string,
+  label: string,
+  stages: string[],
+  text: { running: (stage: string) => string; success: string; pending: string },
+): FlowNode {
+  const bp = flowBatchProgress.value
+  if (!bp.stage) return { key, label, detail: text.pending, state: 'pending' }
+  if (bp.status === 'success') return { key, label, detail: text.success, state: 'success' }
+  const cur = stageIdx(bp.stage)
+  const max = Math.max(...stages.map(stageIdx))
+  if (bp.status === 'failed' || bp.status === 'canceled') {
+    if (stages.includes(bp.stage)) {
+      return {
+        key,
+        label,
+        state: bp.status === 'failed' ? 'failed' : 'canceled',
+        detail: bp.status === 'failed' ? `失败于「${STAGE_LABEL[bp.stage] || bp.stage}」` : '任务已取消',
+      }
+    }
+    return max < cur
+      ? { key, label, detail: text.success, state: 'success' }
+      : { key, label, detail: '未执行', state: 'pending' }
+  }
+  if (stages.includes(bp.stage)) return { key, label, detail: text.running(bp.stage), state: 'running' }
+  if (max < cur) return { key, label, detail: text.success, state: 'success' }
+  return { key, label, detail: bp.stage === 'queued' ? '等待任务开始' : text.pending, state: 'pending' }
+}
+
+const flowNodes = computed<FlowNode[]>(() => {
+  const u = uploadState.value
+  const st = staged.value
+  // 已受理批次（含刷新页面后恢复的进行中批次）意味着上传与发布节点均已完成
+  const acceptedBatchNo = flowBatch.value?.batchNo || publishResult.value?.batchNo || ''
+  const uploadDone = !!acceptedBatchNo || st?.mode === 'pkg' || !!u.package
+  const { hasPre, hasPost, preName, postName } = flowScripts.value
+
+  // 1. 上传安装包
+  let uploadNode: FlowNode
+  if (st?.mode === 'pkg') {
+    uploadNode = { key: 'upload', label: '上传安装包', detail: '使用历史安装包', state: 'success' }
+  } else if (u.active && u.phase === 'upload') {
+    uploadNode = {
+      key: 'upload',
+      label: '上传安装包',
+      detail: u.retry > 0 ? `网络中断，第 ${u.retry} 次重试…` : `上传中 ${u.pct}%`,
+      state: 'running',
+    }
+  } else if (uploadDone) {
+    uploadNode = { key: 'upload', label: '上传安装包', detail: '已校验并登记 SHA256', state: 'success' }
+  } else if (u.error && !u.active) {
+    uploadNode = { key: 'upload', label: '上传安装包', detail: '上传失败，可重试', state: 'failed' }
+  } else {
+    uploadNode = { key: 'upload', label: '上传安装包', detail: '等待上传', state: 'pending' }
+  }
+
+  // 2. 提交发布
+  let publishNode: FlowNode
+  if (acceptedBatchNo) {
+    publishNode = {
+      key: 'publish',
+      label: '提交发布',
+      detail: `已受理 · ${acceptedBatchNo}`,
+      state: 'success',
+    }
+  } else if (u.active && u.phase === 'publish') {
+    publishNode = { key: 'publish', label: '提交发布', detail: '正在受理发布任务…', state: 'running' }
+  } else if (publishError.value && uploadDone && !publishing.value) {
+    publishNode = { key: 'publish', label: '提交发布', detail: '发布请求失败', state: 'failed' }
+  } else {
+    publishNode = {
+      key: 'publish',
+      label: '提交发布',
+      detail: uploadDone ? '等待提交' : '上传完成后提交',
+      state: 'pending',
+    }
+  }
+
+  const prepareNode = stageFlowNode('prepare', '准备部署', ['prepare'], {
+    running: () => '准备部署目录',
+    success: '目录已就绪',
+    pending: '等待任务开始',
+  })
+
+  const precheckNode: FlowNode = hasPre
+    ? stageFlowNode('precheck', '前置校验', ['precheck'], {
+        running: () => `执行中${preName ? ` · ${preName}` : ''}`,
+        success: preName ? `已通过 · ${preName}` : '已通过',
+        pending: preName || '等待执行',
+      })
+    : { key: 'precheck', label: '前置校验', detail: '未选择，跳过', state: 'skipped' }
+
+  const deployNode = stageFlowNode('deploy', '更新目录', ['backup', 'upload', 'verify', 'unpack'], {
+    running: (stage) => STAGE_LABEL[stage] || stage,
+    success: `${flowBatch.value?.tasks.length || current.value?.dirs.length || 0} 个目录已更新`,
+    pending: '等待执行',
+  })
+
+  const scriptNode: FlowNode = hasPost
+    ? stageFlowNode('script', '执行脚本', ['script'], {
+        running: () => `执行中${postName ? ` · ${postName}` : ''}`,
+        success: postName ? `已完成 · ${postName}` : '已完成',
+        pending: postName || '等待执行',
+      })
+    : { key: 'script', label: '执行脚本', detail: '未选择，跳过', state: 'skipped' }
+
+  return [uploadNode, publishNode, prepareNode, precheckNode, deployNode, scriptNode]
+})
 const canManage = computed(() => {
   const p = current.value
   if (!p || !auth.user) return false
@@ -157,6 +352,47 @@ watch(
 
 const selectedHistory = computed(() => history.value.find((h) => h.batchNo === selectedBatch.value) || null)
 const activeBatch = computed(() => history.value.find((h) => h.status === 'running') || history.value[0] || null)
+
+// 批次卡片内每个目录任务的阶段节点：与后端 task_steps 阶段一一对应，随 1.5s 轮询推进
+function buildTaskFlow(t: ProjectTaskBrief): TaskFlowNode[] {
+  const hasPre = !!t.preScriptName
+  const hasPost = !!t.scriptName
+  const defs: { key: string; label: string; stages: string[]; skipped?: boolean; title?: string }[] = [
+    { key: 'prepare', label: '准备', stages: ['prepare'] },
+    { key: 'precheck', label: '前置校验', stages: ['precheck'], skipped: !hasPre, title: t.preScriptName },
+    { key: 'backup', label: '备份', stages: ['backup'] },
+    { key: 'upload', label: '上传包', stages: ['upload'] },
+    { key: 'verify', label: '校验', stages: ['verify'] },
+    { key: 'unpack', label: '解包', stages: ['unpack'] },
+    { key: 'script', label: '执行脚本', stages: ['script'], skipped: !hasPost, title: t.scriptName },
+  ]
+  const cur = stageIdx(t.stage)
+  return defs.map((d) => {
+    const title = d.title || d.label
+    if (d.skipped) return { key: d.key, label: d.label, title, state: 'skipped' as FlowState }
+    if (t.status === 'success') return { key: d.key, label: d.label, title, state: 'success' as FlowState }
+    const max = Math.max(...d.stages.map(stageIdx))
+    if (t.status === 'failed' || t.status === 'canceled' || t.status === 'interrupted') {
+      if (d.stages.includes(t.stage)) {
+        return {
+          key: d.key,
+          label: d.label,
+          title,
+          state: (t.status === 'canceled' ? 'canceled' : 'failed') as FlowState,
+        }
+      }
+      return { key: d.key, label: d.label, title, state: (max < cur ? 'success' : 'pending') as FlowState }
+    }
+    if (d.stages.includes(t.stage)) return { key: d.key, label: d.label, title, state: 'running' as FlowState }
+    return { key: d.key, label: d.label, title, state: (max < cur ? 'success' : 'pending') as FlowState }
+  })
+}
+
+const taskFlows = computed<Record<number, TaskFlowNode[]>>(() => {
+  const map: Record<number, TaskFlowNode[]> = {}
+  for (const t of activeBatch.value?.tasks || []) map[t.id] = buildTaskFlow(t)
+  return map
+})
 
 // 选中批次即项目当前版本时（如仅有一条发布记录），回滚无意义，禁用按钮。
 const selectedIsCurrent = computed(() =>
@@ -938,6 +1174,32 @@ function closePublishResult() {
             <el-button type="primary" :disabled="!staged || !current.dirs.length || publishing" :loading="publishing" @click="clickPublish">发布项目</el-button>
           </div>
 
+          <!-- 执行步骤：上传 → 发布受理 → 目标机各阶段节点，随上传进度与批次轮询实时推进 -->
+          <div class="flow-card" v-if="flowVisible">
+            <div class="flow-head">
+              <span class="flow-title">执行步骤</span>
+              <span class="flow-sub">实时同步上传、发布与目标机脚本执行节点</span>
+            </div>
+            <div class="flow-nodes">
+              <template v-for="(n, ni) in flowNodes" :key="n.key">
+                <div class="flow-node" :class="n.state">
+                  <span class="flow-dot">
+                    <el-icon v-if="n.state === 'success'"><Check /></el-icon>
+                    <el-icon v-else-if="n.state === 'failed' || n.state === 'canceled'"><Close /></el-icon>
+                    <el-icon v-else-if="n.state === 'running'" class="flow-spin"><Loading /></el-icon>
+                    <span v-else-if="n.state === 'skipped'">–</span>
+                    <span v-else>{{ ni + 1 }}</span>
+                  </span>
+                  <div class="flow-text">
+                    <div class="flow-label">{{ n.label }}</div>
+                    <div class="flow-detail" :title="n.detail">{{ n.detail }}</div>
+                  </div>
+                </div>
+                <span v-if="ni < flowNodes.length - 1" class="flow-link" :class="{ done: n.state === 'success' }" />
+              </template>
+            </div>
+          </div>
+
           <el-alert
             v-if="publishError"
             type="error"
@@ -977,6 +1239,20 @@ function closePublishResult() {
                 <span class="bt-path pr-mono">{{ t.targetPath }}</span>
                 <el-tag size="small" :type="statusMeta[t.status]?.type || 'info'" effect="light">{{ statusMeta[t.status]?.label || t.status }}</el-tag>
                 <span class="bt-pct">{{ t.progress }}%</span>
+              </div>
+              <div class="tf-row" v-if="taskFlows[t.id]">
+                <template v-for="(n, ni) in taskFlows[t.id]" :key="n.key">
+                  <div class="tf-node" :class="n.state" :title="n.title">
+                    <span class="tf-dot">
+                      <el-icon v-if="n.state === 'success'"><Check /></el-icon>
+                      <el-icon v-else-if="n.state === 'failed' || n.state === 'canceled'"><Close /></el-icon>
+                      <el-icon v-else-if="n.state === 'running'" class="flow-spin"><Loading /></el-icon>
+                      <span v-else-if="n.state === 'skipped'">–</span>
+                    </span>
+                    <span class="tf-label">{{ n.label }}</span>
+                  </div>
+                  <span v-if="ni < taskFlows[t.id].length - 1" class="tf-link" :class="{ done: n.state === 'success' }" />
+                </template>
               </div>
               <el-progress :percentage="t.progress" :stroke-width="6" :show-text="false" />
               <div class="bt-msg" v-if="t.message && t.status !== 'success'">{{ t.message }}</div>
@@ -1714,6 +1990,162 @@ function closePublishResult() {
   color: var(--pr-sub);
 }
 
+/* 执行步骤节点 */
+.flow-card {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e3e9f5;
+  background: #fbfcff;
+  border-radius: 10px;
+}
+
+.flow-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.flow-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #3d4a5c;
+}
+
+.flow-sub {
+  font-size: 11px;
+  color: #9aa1ae;
+}
+
+.flow-nodes {
+  display: flex;
+  align-items: flex-start;
+}
+
+.flow-node {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.flow-dot {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8a93a5;
+  background: #eef1f7;
+  border: 1px solid #d9dfea;
+  box-sizing: border-box;
+}
+
+.flow-dot .el-icon {
+  font-size: 12px;
+}
+
+.flow-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.flow-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #5b6474;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-detail {
+  font-size: 10px;
+  color: #9aa1ae;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.flow-link {
+  flex: 0 0 14px;
+  height: 2px;
+  margin: 8px 4px 0;
+  border-radius: 1px;
+  background: #dfe4ee;
+}
+
+.flow-link.done {
+  background: var(--el-color-success);
+}
+
+.flow-node.running .flow-dot {
+  color: #fff;
+  background: var(--pr-brand);
+  border-color: var(--pr-brand);
+}
+
+.flow-node.running .flow-label,
+.flow-node.running .flow-detail {
+  color: var(--pr-brand);
+}
+
+.flow-node.success .flow-dot {
+  color: #fff;
+  background: var(--el-color-success);
+  border-color: var(--el-color-success);
+}
+
+.flow-node.failed .flow-dot {
+  color: #fff;
+  background: var(--el-color-danger);
+  border-color: var(--el-color-danger);
+}
+
+.flow-node.failed .flow-label,
+.flow-node.failed .flow-detail {
+  color: var(--el-color-danger);
+}
+
+.flow-node.canceled .flow-dot {
+  color: #fff;
+  background: #9aa1ae;
+  border-color: #9aa1ae;
+}
+
+.flow-node.canceled .flow-label {
+  color: #8a93a5;
+}
+
+.flow-node.skipped .flow-dot {
+  border-style: dashed;
+  background: transparent;
+  color: #b3bac7;
+}
+
+.flow-node.skipped .flow-label,
+.flow-node.skipped .flow-detail {
+  color: #b3bac7;
+}
+
+.flow-spin {
+  animation: flow-spin 1s linear infinite;
+}
+
+@keyframes flow-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* 批次进度 */
 .batch {
   margin-top: 14px;
@@ -1770,6 +2202,105 @@ function closePublishResult() {
   font-size: 11px;
   color: #9aa1ae;
   margin-top: 3px;
+}
+
+/* 批次任务阶段节点 */
+.tf-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 0;
+  margin: 0 0 6px;
+}
+
+.tf-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #8a93a5;
+  white-space: nowrap;
+}
+
+.tf-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  color: #8a93a5;
+  background: #eef1f7;
+  border: 1px solid #d9dfea;
+  box-sizing: border-box;
+}
+
+.tf-dot .el-icon {
+  font-size: 10px;
+}
+
+.tf-dash {
+  line-height: 1;
+}
+
+.tf-link {
+  width: 12px;
+  height: 1px;
+  margin: 0 3px;
+  background: #dfe4ee;
+}
+
+.tf-link.done {
+  background: var(--el-color-success);
+}
+
+.tf-node.running {
+  color: var(--pr-brand);
+  font-weight: 600;
+}
+
+.tf-node.running .tf-dot {
+  color: #fff;
+  background: var(--pr-brand);
+  border-color: var(--pr-brand);
+}
+
+.tf-node.success {
+  color: #5b8a67;
+}
+
+.tf-node.success .tf-dot {
+  color: #fff;
+  background: var(--el-color-success);
+  border-color: var(--el-color-success);
+}
+
+.tf-node.failed {
+  color: var(--el-color-danger);
+  font-weight: 600;
+}
+
+.tf-node.failed .tf-dot {
+  color: #fff;
+  background: var(--el-color-danger);
+  border-color: var(--el-color-danger);
+}
+
+.tf-node.canceled .tf-dot {
+  color: #fff;
+  background: #9aa1ae;
+  border-color: #9aa1ae;
+}
+
+.tf-node.skipped {
+  color: #b3bac7;
+}
+
+.tf-node.skipped .tf-dot {
+  border-style: dashed;
+  background: transparent;
+  color: #b3bac7;
 }
 
 /* 历史 */

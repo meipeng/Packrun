@@ -41,14 +41,16 @@ type ProjectView struct {
 
 // TaskBrief 历史条目内的单目录任务摘要。
 type TaskBrief struct {
-	ID         uint   `json:"id"`
-	TaskNo     string `json:"taskNo"`
-	ServerName string `json:"serverName"`
-	TargetPath string `json:"targetPath"`
-	Status     string `json:"status"`
-	Stage      string `json:"stage"`
-	Progress   int    `json:"progress"`
-	Message    string `json:"message"`
+	ID            uint   `json:"id"`
+	TaskNo        string `json:"taskNo"`
+	ServerName    string `json:"serverName"`
+	TargetPath    string `json:"targetPath"`
+	Status        string `json:"status"`
+	Stage         string `json:"stage"`
+	Progress      int    `json:"progress"`
+	Message       string `json:"message"`
+	PreScriptName string `json:"preScriptName"`
+	ScriptName    string `json:"scriptName"`
 }
 
 // HistoryItem 项目发布历史条目：同批次（BatchNo）聚合为一条记录。
@@ -931,6 +933,7 @@ func (a *App) projectHistory(c *gin.Context) {
 		items[i].Tasks = append(items[i].Tasks, TaskBrief{
 			ID: t.ID, TaskNo: t.TaskNo, ServerName: t.ServerName, TargetPath: t.TargetPath,
 			Status: t.Status, Stage: t.Stage, Progress: t.Progress, Message: t.Message,
+			PreScriptName: t.PreScriptName, ScriptName: t.ScriptName,
 		})
 	}
 	for i := range items {

@@ -305,6 +305,9 @@ export interface ProjectTaskBrief {
   stage: string
   progress: number
   message: string
+  /** 任务受理时固化的脚本名，空表示未绑定；用于工作台步骤节点展示 */
+  preScriptName?: string
+  scriptName?: string
 }
 
 export interface ProjectHistoryItem {
