@@ -161,9 +161,9 @@ func defaults() *Config {
 		},
 		Remote: RemoteConfig{
 			TerminalEnabled:    true,
-			IdleTimeoutSeconds: 600,
+			IdleTimeoutSeconds: 1800,
 			MaxSessionsPerUser: 5,
-			UploadMaxMB:        200,
+			UploadMaxMB:        512,
 		},
 		Alert: AlertConfig{
 			Format:           "wecom",
@@ -221,7 +221,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("remote.idle_timeout_seconds 不能为负数：%d", c.Remote.IdleTimeoutSeconds)
 	}
 	if c.Remote.IdleTimeoutSeconds == 0 {
-		c.Remote.IdleTimeoutSeconds = 600
+		c.Remote.IdleTimeoutSeconds = 1800
 	}
 	if c.Remote.MaxSessionsPerUser < 0 {
 		return fmt.Errorf("remote.max_sessions_per_user 不能为负数：%d", c.Remote.MaxSessionsPerUser)
@@ -233,7 +233,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("remote.upload_max_mb 不能为负数：%d", c.Remote.UploadMaxMB)
 	}
 	if c.Remote.UploadMaxMB == 0 {
-		c.Remote.UploadMaxMB = 200
+		c.Remote.UploadMaxMB = 512
 	}
 
 	switch c.Alert.Format {

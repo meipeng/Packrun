@@ -123,7 +123,11 @@ func (a *App) dialServerSFTP(srv *model.Server) (sftpClient, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	sc, err := sftp.NewClient(client)
+	// UseConcurrentWrites：io.Copy 到远端文件会走 sftp.File.ReadFrom。
+	// 默认（不开启）逐包同步写：每 32KiB 等一次 SSH 往返，大文件（几十 MB 的 war/jar）
+	// 会把浏览器侧进度停在 100% 很久，看起来像卡死；开启后最多 64 个写请求并发在途，
+	// 大文件上传速度提升一个数量级。写入失败时上层会 Remove 远端半截文件，无残留风险。
+	sc, err := sftp.NewClient(client, sftp.UseConcurrentWrites(true))
 	if err != nil {
 		_ = client.Close()
 		return nil, nil, err
@@ -365,7 +369,7 @@ func (a *App) uploadServerFile(c *gin.Context) {
 	}
 	maxBytes := int64(a.Cfg.Remote.UploadMaxMB) << 20
 	if a.Cfg.Remote.UploadMaxMB <= 0 {
-		maxBytes = 200 << 20
+		maxBytes = 512 << 20
 	}
 	// 有 Content-Length 的直接拒绝；chunked 交给 MaxBytesReader 兜底（留 64KiB 表单余量）。
 	if c.Request.ContentLength > maxBytes+64<<10 {
@@ -393,12 +397,19 @@ func (a *App) uploadServerFile(c *gin.Context) {
 		badRequest(c, err.Error())
 		return
 	}
-	file, _, err := c.Request.FormFile("file")
+	file, header, err := c.Request.FormFile("file")
 	if err != nil {
 		badRequest(c, "缺少上传文件字段 file")
 		return
 	}
 	defer file.Close()
+	// 用 LimitReader 包一层：它携带剩余字节数（N），能让 sftp.File.ReadFrom 识别出文件大小
+	// 并启用并发写通道；否则 ≤4MiB 的内存 multipart 文件不暴露 Size/Stat，
+	// 即使开启 UseConcurrentWrites 也会退回逐包同步写。
+	var src io.Reader = file
+	if header != nil && header.Size > 0 {
+		src = io.LimitReader(file, header.Size)
+	}
 
 	sc, closeSFTP, err := a.dialServerSFTP(srv)
 	if err != nil {
@@ -412,7 +423,7 @@ func (a *App) uploadServerFile(c *gin.Context) {
 		badRequest(c, "创建远端文件失败："+err.Error())
 		return
 	}
-	n, copyErr := io.Copy(wc, file)
+	n, copyErr := io.Copy(wc, src)
 	closeErr := wc.Close()
 	if copyErr != nil || closeErr != nil {
 		// 半截文件会污染目标目录，写入失败时删除远端残留。

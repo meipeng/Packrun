@@ -108,8 +108,8 @@ location / {
     proxy_buffering         off;
     proxy_connect_timeout   10s;
     proxy_send_timeout      600s;
-    # 覆盖终端空闲超时（默认 600s，看门狗扫描最坏 630s）
-    proxy_read_timeout      700s;
+    # 覆盖终端空闲超时（默认 1800s，看门狗扫描最坏 1830s）
+    proxy_read_timeout      1900s;
 }
 EOF
     return
@@ -139,8 +139,8 @@ location ${base}/ {
     proxy_buffering         off;
     proxy_connect_timeout   10s;
     proxy_send_timeout      600s;
-    # 覆盖终端空闲超时（默认 600s，看门狗扫描最坏 630s）
-    proxy_read_timeout      700s;
+    # 覆盖终端空闲超时（默认 1800s，看门狗扫描最坏 1830s）
+    proxy_read_timeout      1900s;
 }
 EOF
 }

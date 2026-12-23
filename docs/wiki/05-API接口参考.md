@@ -517,7 +517,7 @@
 - 连接成功后为二进制帧（终端输入/输出）；文本帧 JSON 控制消息：
   - 上行 `{"type":"resize","cols":C,"rows":R}`：终端尺寸变化（自适应窗口后发送）；
   - 下行 `{"type":"closed","reason":"..."}`：服务端断开通知（空闲超时、SSH 断开、会话结束等）。
-- 限额：`remote.terminal_enabled` 总开关；`remote.idle_timeout_seconds` 空闲断开（默认 600s）；
+- 限额：`remote.terminal_enabled` 总开关；`remote.idle_timeout_seconds` 空闲断开（默认 1800s）；
   `remote.max_sessions_per_user` 单用户并发会话上限（默认 5，超出返回 429）。
 - 审计：`terminal.open`（建立）/ `terminal.close`（时长与断开原因）。
 
@@ -528,7 +528,7 @@
 - `GET /servers/:id/files/read?path=` → `{path, content, size}`；仅支持 ≤256KB 的
   UTF-8 文本文件（含 NUL 字节或非法 UTF-8 判为二进制拒绝），目录/超限分别返回 400/413；
 - `POST /servers/:id/files/upload`：multipart（`path`=目标文件完整绝对路径、`file`、
-  `otp`），受 `remote.upload_max_mb`（默认 200MB）限制，超限 413；写入失败自动清理远端残留；
+  `otp`），受 `remote.upload_max_mb`（默认 512MB）限制，超限 413；写入失败自动清理远端残留；
 - `POST /servers/:id/files/write`：`{path, content, otp}`，在线编辑整文件覆盖保存，
   content 上限 256KB（超限 413）；
 - `POST /servers/:id/files/mkdir`：`{path, otp}`；

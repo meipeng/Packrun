@@ -72,11 +72,12 @@ remote:
   # 是否开放浏览器 SSH 终端；关闭后文件管理不受影响。
   terminal_enabled: true
   # 终端空闲断开时间（秒）：无输入输出超过该时长自动关闭会话，防僵尸连接泄漏凭据会话。
-  idle_timeout_seconds: 600
+  # 默认 1800（30 分钟）；若经 Nginx 反代，proxy_read_timeout 需大于此值（样例 1900s）。
+  idle_timeout_seconds: 1800
   # 单用户同时打开的终端会话上限，超出后拒绝新连接。
   max_sessions_per_user: 5
-  # SFTP 单文件上传上限（MB），超出直接拒绝。
-  upload_max_mb: 200
+  # SFTP 单文件上传上限（MB），超出直接拒绝；默认 512（与安装包上限、Nginx 522m 对齐）。
+  upload_max_mb: 512
 
 bootstrap:
   # 首次启动自动创建的管理员，登录后请立即绑定动态口令并改密。
