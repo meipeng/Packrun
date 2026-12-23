@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowRight, Plus, Refresh } from '@element-plus/icons-vue'
 import {
   directoryApi,
   serverApi,
@@ -32,6 +32,22 @@ const router = useRouter()
 const auth = useAuthStore()
 const list = ref<Server[]>([])
 const loading = ref(false)
+
+// ---------- 列表排序：按服务器名称（中文按拼音、数字按自然序） ----------
+const nameCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+const sortedList = computed(() =>
+  [...list.value].sort((a, b) => nameCollator.compare(a.name || '', b.name || '') || a.id - b.id),
+)
+
+// ---------- 卡片展开状态（保留原表格行的指标展开交互） ----------
+const expandedIds = ref<Set<number>>(new Set())
+
+function toggleExpand(id: number) {
+  const next = new Set(expandedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedIds.value = next
+}
 
 // ---------- 资源监控汇总 ----------
 
@@ -515,127 +531,161 @@ onMounted(() => load())
       </div>
     </div>
 
-    <div class="pr-card">
-      <el-table v-loading="loading" :data="list" style="width: 100%">
-        <el-table-column type="expand">
-          <template #default="{ row }">
-            <div v-if="row.metrics" class="metric-detail">
-              <template v-if="row.metrics.status === 'online'">
-                <div class="md-head">
-                  <div class="md-ident">
-                    <span class="status-dot" :class="row.status" />
-                    <span class="md-host">{{ row.metrics.hostname || row.name }}</span>
-                    <el-tag size="small" effect="plain">{{ row.metrics.os || '系统未知' }}</el-tag>
-                  </div>
-                  <div class="md-meta">
-                    <span>运行 {{ formatUptime(row.metrics.uptimeSec) }}</span>
-                    <span>采集于 {{ formatDateTime(row.metrics.probedAt) }}</span>
-                    <span>{{ row.metrics.probeMode === 'local' ? '本地沙箱' : 'SSH 采集' }}</span>
-                  </div>
-                </div>
-
-                <div class="md-body">
-                  <MetricRing
-                    :percentage="memPct(row.metrics)"
-                    label="内存"
-                    :caption="`${formatMB(row.metrics.memUsedMB)} / ${formatMB(row.metrics.memTotalMB)}`"
-                  />
-                  <MetricRing
-                    :percentage="rootDiskPct(row.metrics)"
-                    label="根分区磁盘"
-                    :caption="rootDiskCaption(row.metrics)"
-                  />
-                  <MetricRing
-                    :percentage="loadPct(row.metrics)"
-                    :display="row.metrics.cpuCores ? row.metrics.load1.toFixed(2) : '—'"
-                    unit=""
-                    label="CPU 负载"
-                    :caption="`${row.metrics.cpuCores || '—'} 核 · 1 分钟`"
-                  />
-                  <div class="md-load-panel">
-                    <div class="md-load-title">负载窗口</div>
-                    <div v-for="item in loadWindows(row.metrics)" :key="item.label" class="load-row">
-                      <span class="load-label">{{ item.label }}</span>
-                      <div class="load-track">
-                        <span class="load-fill" :style="{ width: `${item.width}%`, background: item.color }" />
-                      </div>
-                      <span class="load-num">{{ item.value.toFixed(2) }}</span>
-                    </div>
-                    <div class="md-load-foot">负载达到 {{ row.metrics.cpuCores || 1 }} 时 CPU 满载</div>
-                  </div>
-                </div>
-
-                <div class="md-disks">
-                  <div class="md-section-title">目录磁盘占用</div>
-                  <div v-for="u in dirsOf(row.metrics)" :key="u.path" class="disk-row">
-                    <span class="disk-path pr-mono" :title="u.path">{{ u.path }}</span>
-                    <div class="disk-track">
-                      <span
-                        class="disk-fill"
-                        :style="{ width: `${Math.min(100, u.pct)}%`, background: usageColor(u.pct) }"
-                      />
-                    </div>
-                    <span class="disk-pct" :class="`lv-${usageLevel(u.pct)}`">{{ Math.round(u.pct) }}%</span>
-                    <span class="disk-size">{{ formatMB(u.usedMB) }} / {{ formatMB(u.totalMB) }}</span>
-                  </div>
-                  <div v-if="!dirsOf(row.metrics).length" class="md-none">暂无磁盘数据</div>
-                </div>
-              </template>
-              <el-alert v-else type="error" :closable="false" :title="row.metrics.message || '采集失败'" />
-            </div>
-            <el-empty v-else description="暂无采集数据，点击「检测」立即采集；配置后台采集间隔后自动更新" :image-size="60" />
-          </template>
-        </el-table-column>
-        <el-table-column label="服务器" min-width="185">
-          <template #default="{ row }">
+    <div v-loading="loading" class="server-list">
+      <div v-if="sortedList.length" class="server-grid">
+        <article
+          v-for="row in sortedList"
+          :key="row.id"
+          class="server-card"
+          :class="{ 'is-expanded': expandedIds.has(row.id) }"
+        >
+          <div class="sc-head">
             <div class="srv">
-              <span class="name">{{ row.name }}</span>
+              <span class="name" :title="row.name">{{ row.name }}</span>
               <el-tag :type="envMeta(row.env).type" size="small" effect="light">{{ envMeta(row.env).label }}</el-tag>
             </div>
-            <div class="addr pr-mono">{{ row.username }}@{{ row.host }}:{{ row.port }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column label="认证" width="175">
-          <template #default="{ row }">
-            <div class="auth">{{ row.authType === 'key' ? '密钥' : '口令' }}</div>
-            <div class="ref pr-mono" :title="row.credentialRef">{{ row.credentialRef }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column prop="maxConcurrent" label="并发" width="60" />
-        <el-table-column label="运行状态" width="190">
-          <template #default="{ row }">
-            <div class="status-cell">
-              <span class="status-dot" :class="row.status" />
-              <el-tag :type="serverStatusMeta(row.status).type" size="small">
-                {{ serverStatusMeta(row.status).label }}
-              </el-tag>
+            <div class="sc-head-right">
+              <div class="status-cell">
+                <span class="status-dot" :class="row.status" />
+                <el-tag :type="serverStatusMeta(row.status).type" size="small">
+                  {{ serverStatusMeta(row.status).label }}
+                </el-tag>
+              </div>
+              <button
+                type="button"
+                class="sc-toggle"
+                :aria-expanded="expandedIds.has(row.id)"
+                :aria-label="expandedIds.has(row.id) ? '收起运行指标' : '展开运行指标'"
+                :title="expandedIds.has(row.id) ? '收起运行指标' : '展开运行指标'"
+                @click="toggleExpand(row.id)"
+              >
+                <el-icon><ArrowRight /></el-icon>
+              </button>
             </div>
-            <div v-if="row.metrics?.status === 'online'" class="metric-line" :title="`负载 ${row.metrics.load1.toFixed(2)} · 内存 ${memPct(row.metrics) ?? '—'}% · 磁盘 ${rootDiskPct(row.metrics) ?? '—'}%`">
-              <span :class="`lv-${usageLevel(loadPct(row.metrics))}`">负载 {{ row.metrics.load1.toFixed(2) }}</span>
-              <span class="sep">·</span>
-              <span :class="`lv-${usageLevel(memPct(row.metrics))}`">内存 {{ memPct(row.metrics) ?? '—' }}%</span>
-              <span class="sep">·</span>
-              <span :class="`lv-${usageLevel(rootDiskPct(row.metrics))}`">磁盘 {{ rootDiskPct(row.metrics) ?? '—' }}%</span>
+          </div>
+
+          <div class="addr pr-mono">{{ row.username }}@{{ row.host }}:{{ row.port }}</div>
+          <div v-if="row.metrics?.status === 'online'" class="metric-line" :title="`负载 ${row.metrics.load1.toFixed(2)} · 内存 ${memPct(row.metrics) ?? '—'}% · 磁盘 ${rootDiskPct(row.metrics) ?? '—'}%`">
+            <span :class="`lv-${usageLevel(loadPct(row.metrics))}`">负载 {{ row.metrics.load1.toFixed(2) }}</span>
+            <span class="sep">·</span>
+            <span :class="`lv-${usageLevel(memPct(row.metrics))}`">内存 {{ memPct(row.metrics) ?? '—' }}%</span>
+            <span class="sep">·</span>
+            <span :class="`lv-${usageLevel(rootDiskPct(row.metrics))}`">磁盘 {{ rootDiskPct(row.metrics) ?? '—' }}%</span>
+          </div>
+          <div v-else-if="row.metrics && row.metrics.status === 'offline'" class="metric-line fail" :title="row.metrics.message">
+            {{ row.metrics.message }}
+          </div>
+
+          <div class="sc-body">
+            <div class="sc-fields">
+              <div class="field">
+                <div class="field-label">认证</div>
+                <div class="auth">{{ row.authType === 'key' ? '密钥' : '口令' }}</div>
+                <div class="ref pr-mono" :title="row.credentialRef">{{ row.credentialRef }}</div>
+              </div>
+              <div class="field">
+                <div class="field-label">并发</div>
+                <div class="field-value">{{ row.maxConcurrent }}</div>
+              </div>
+              <div class="field field-wide">
+                <div class="field-label">指纹</div>
+                <template v-if="row.hostKeyFingerprint">
+                  <div class="fp-line">
+                    <el-tooltip :content="row.hostKeyFingerprint" placement="top">
+                      <span class="fp pr-mono">{{ shortFp(row.hostKeyFingerprint) }}</span>
+                    </el-tooltip>
+                    <span class="fp-sub">已登记（{{ row.hostKeyAlgo }}）</span>
+                  </div>
+                </template>
+                <span v-else class="fp-sub">未登记 · 首次连接自动信任</span>
+              </div>
+              <div class="field field-wide">
+                <div class="field-label">备注</div>
+                <div class="remark" :class="{ muted: !row.remark }" :title="row.remark">{{ row.remark || '—' }}</div>
+              </div>
             </div>
-            <div v-else-if="row.metrics && row.metrics.status === 'offline'" class="metric-line fail" :title="row.metrics.message">
-              {{ row.metrics.message }}
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="指纹" width="130">
-          <template #default="{ row }">
-            <template v-if="row.hostKeyFingerprint">
-              <el-tooltip :content="row.hostKeyFingerprint" placement="top">
-                <span class="fp pr-mono">{{ shortFp(row.hostKeyFingerprint) }}</span>
-              </el-tooltip>
-              <div class="fp-sub">已登记（{{ row.hostKeyAlgo }}）</div>
+
+            <template v-if="expandedIds.has(row.id)">
+              <div v-if="row.metrics" class="metric-detail">
+                <template v-if="row.metrics.status === 'online'">
+                  <div class="md-head">
+                    <div class="md-ident">
+                      <span class="status-dot" :class="row.status" />
+                      <span class="md-host">{{ row.metrics.hostname || row.name }}</span>
+                      <el-tag size="small" effect="plain">{{ row.metrics.os || '系统未知' }}</el-tag>
+                    </div>
+                    <div class="md-meta">
+                      <span>运行 {{ formatUptime(row.metrics.uptimeSec) }}</span>
+                      <span>采集于 {{ formatDateTime(row.metrics.probedAt) }}</span>
+                      <span>{{ row.metrics.probeMode === 'local' ? '本地沙箱' : 'SSH 采集' }}</span>
+                    </div>
+                  </div>
+
+                  <div class="md-body">
+                    <MetricRing
+                      :percentage="memPct(row.metrics)"
+                      label="内存"
+                      :caption="`${formatMB(row.metrics.memUsedMB)} / ${formatMB(row.metrics.memTotalMB)}`"
+                      :size="80"
+                      :stroke="8"
+                    />
+                    <MetricRing
+                      :percentage="rootDiskPct(row.metrics)"
+                      label="根分区磁盘"
+                      :caption="rootDiskCaption(row.metrics)"
+                      :size="80"
+                      :stroke="8"
+                    />
+                    <MetricRing
+                      :percentage="loadPct(row.metrics)"
+                      :display="row.metrics.cpuCores ? row.metrics.load1.toFixed(2) : '—'"
+                      unit=""
+                      label="CPU 负载"
+                      :caption="`${row.metrics.cpuCores || '—'} 核 · 1 分钟`"
+                      :size="80"
+                      :stroke="8"
+                    />
+                    <div class="md-load-panel">
+                      <div class="md-load-title">负载窗口</div>
+                      <div v-for="item in loadWindows(row.metrics)" :key="item.label" class="load-row">
+                        <span class="load-label">{{ item.label }}</span>
+                        <div class="load-track">
+                          <span class="load-fill" :style="{ width: `${item.width}%`, background: item.color }" />
+                        </div>
+                        <span class="load-num">{{ item.value.toFixed(2) }}</span>
+                      </div>
+                      <div class="md-load-foot">负载达到 {{ row.metrics.cpuCores || 1 }} 时 CPU 满载</div>
+                    </div>
+                  </div>
+
+                  <div class="md-disks">
+                    <div class="md-section-title">目录磁盘占用</div>
+                    <div v-for="u in dirsOf(row.metrics)" :key="u.path" class="disk-row">
+                      <span class="disk-path pr-mono" :title="u.path">{{ u.path }}</span>
+                      <div class="disk-track">
+                        <span
+                          class="disk-fill"
+                          :style="{ width: `${Math.min(100, u.pct)}%`, background: usageColor(u.pct) }"
+                        />
+                      </div>
+                      <span class="disk-pct" :class="`lv-${usageLevel(u.pct)}`">{{ Math.round(u.pct) }}%</span>
+                      <span class="disk-size">{{ formatMB(u.usedMB) }} / {{ formatMB(u.totalMB) }}</span>
+                    </div>
+                    <div v-if="!dirsOf(row.metrics).length" class="md-none">暂无磁盘数据</div>
+                  </div>
+                </template>
+                <el-alert v-else type="error" :closable="false" :title="row.metrics.message || '采集失败'" />
+              </div>
+              <el-empty
+                v-else
+                class="metric-empty"
+                description="暂无采集数据，点击「检测」立即采集；配置后台采集间隔后自动更新"
+                :image-size="60"
+              />
             </template>
-            <span v-else class="fp-sub">未登记 · 首次连接自动信任</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="remark" label="备注" min-width="80" show-overflow-tooltip />
-        <el-table-column label="操作" width="330">
-          <template #default="{ row }">
+          </div>
+
+          <div class="sc-actions">
             <el-button link type="primary" @click="probe(row)">检测</el-button>
             <el-button link type="primary" @click="openHostKey(row)">指纹</el-button>
             <el-button link type="primary" @click="openDirs(row)">目录</el-button>
@@ -643,9 +693,10 @@ onMounted(() => load())
             <el-button v-if="auth.canDeploy" link type="primary" @click="router.push(`/servers/${row.id}/terminal`)">终端</el-button>
             <el-button v-if="auth.isAdmin" link type="primary" @click="openEdit(row)">编辑</el-button>
             <el-button v-if="auth.isAdmin" link type="danger" @click="remove(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+          </div>
+        </article>
+      </div>
+      <el-empty v-else-if="!loading" description="暂无服务器" :image-size="80" />
     </div>
 
     <el-dialog v-model="dialog.visible" :title="dialog.form.id ? '编辑服务器' : '新增服务器'" width="560px">
@@ -876,15 +927,23 @@ onMounted(() => load())
 </template>
 
 <style scoped>
+.pr-page-head {
+  flex-wrap: wrap;
+}
+
 .actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 10px;
+  margin-left: auto;
 }
 
 .auto-label {
   font-size: 12px;
   color: var(--pr-sub);
+  white-space: nowrap;
 }
 
 /* ---------- 顶部监控卡片 ---------- */
@@ -1002,16 +1061,108 @@ onMounted(() => load())
   text-overflow: ellipsis;
 }
 
-/* ---------- 表格里的状态 ---------- */
+/* ---------- 服务器卡片网格 ---------- */
+
+.server-list {
+  min-height: 120px;
+}
+
+.server-grid {
+  display: grid;
+  /* 统一列宽：可用宽度不足 340px 时自动降为单列，所有行与列等宽、等间距 */
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+
+.server-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px 18px;
+  background: var(--pr-panel);
+  border: 1px solid var(--pr-line);
+  border-radius: 12px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.server-card:hover {
+  border-color: #cbd5ea;
+  box-shadow: 0 4px 16px rgba(31, 43, 80, 0.05);
+}
+
+.server-card.is-expanded {
+  border-color: #b9c9f5;
+  box-shadow: 0 4px 16px rgba(47, 107, 255, 0.06);
+}
+
+.sc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
 
 .srv {
   display: flex;
   align-items: center;
+  flex: 1;
+  min-width: 0;
   gap: 8px;
 }
 
 .name {
+  min-width: 0;
+  font-size: 14px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.srv .el-tag {
+  flex-shrink: 0;
+}
+
+.sc-head-right {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.sc-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pr-sub);
+  cursor: pointer;
+  transition: transform 0.18s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.sc-toggle:hover {
+  background: #eef1f7;
+  color: var(--pr-text);
+}
+
+.sc-toggle:focus-visible {
+  outline: 2px solid rgba(47, 107, 255, 0.35);
+  outline-offset: 1px;
+}
+
+.sc-toggle .el-icon {
+  font-size: 14px;
+}
+
+.server-card.is-expanded .sc-toggle {
+  transform: rotate(90deg);
+  color: var(--pr-brand);
 }
 
 .addr,
@@ -1020,15 +1171,87 @@ onMounted(() => load())
   margin-top: 3px;
 }
 
+.addr {
+  margin-top: 5px;
+}
+
 .ref {
-  max-width: 148px;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.sc-body {
+  margin-bottom: 14px;
+}
+
+.sc-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px;
+  gap: 12px 16px;
+  align-items: start;
+  margin-top: 12px;
+}
+
+.field {
+  min-width: 0;
+}
+
+.field-wide {
+  grid-column: 1 / -1;
+}
+
+.field-label {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--pr-sub);
+}
+
+.field-value {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
 .auth {
   font-size: 13px;
+}
+
+.fp-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.fp-line .fp-sub {
+  margin-top: 0;
+}
+
+.remark {
+  font-size: 13px;
+  color: var(--pr-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.remark.muted {
+  color: var(--pr-sub);
+}
+
+.sc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 14px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px dashed var(--pr-line);
+}
+
+.sc-actions :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 .host-row {
@@ -1134,18 +1357,23 @@ onMounted(() => load())
 /* ---------- 展开后的指标面板 ---------- */
 
 .metric-detail {
-  margin: 2px 16px 16px;
-  padding: 16px 18px;
+  margin: 12px 0 0;
+  padding: 14px 15px 15px;
   background: linear-gradient(180deg, #f8faff 0%, #fcfdff 100%);
   border: 1px solid #e9edf7;
   border-radius: 10px;
+}
+
+.metric-empty {
+  margin-top: 8px;
+  padding: 14px 0 0;
 }
 
 .md-head {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .md-ident {
@@ -1170,16 +1398,22 @@ onMounted(() => load())
 
 .md-body {
   display: grid;
-  grid-template-columns: repeat(3, 118px) minmax(220px, 1fr);
-  gap: 14px 18px;
-  align-items: stretch;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 10px;
+  align-items: start;
+}
+
+.metric-detail :deep(.ring-caption) {
+  white-space: nowrap;
+  font-size: 10px;
 }
 
 .md-load-panel {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 12px 16px;
+  grid-column: 1 / -1;
+  padding: 12px 14px;
   background: #fff;
   border: 1px solid #e9edf7;
   border-radius: 10px;
@@ -1193,9 +1427,9 @@ onMounted(() => load())
 
 .load-row {
   display: grid;
-  grid-template-columns: 46px minmax(80px, 1fr) 44px;
+  grid-template-columns: 46px minmax(60px, 1fr) 44px;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin-top: 10px;
   font-size: 12px;
   color: var(--pr-sub);
@@ -1229,9 +1463,9 @@ onMounted(() => load())
 
 .md-disks {
   display: grid;
-  gap: 9px;
-  margin-top: 16px;
-  padding-top: 14px;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
   border-top: 1px dashed #e3e8f4;
 }
 
@@ -1243,13 +1477,17 @@ onMounted(() => load())
 
 .disk-row {
   display: grid;
-  grid-template-columns: minmax(150px, 280px) minmax(120px, 1fr) 48px 130px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    'path pct size'
+    'track track track';
   align-items: center;
-  gap: 12px;
+  gap: 6px 10px;
   font-size: 12px;
 }
 
 .disk-path {
+  grid-area: path;
   color: #4b5563;
   white-space: nowrap;
   overflow: hidden;
@@ -1257,6 +1495,7 @@ onMounted(() => load())
 }
 
 .disk-track {
+  grid-area: track;
   height: 8px;
   border-radius: 99px;
   background: #eef1f7;
@@ -1271,11 +1510,13 @@ onMounted(() => load())
 }
 
 .disk-pct {
+  grid-area: pct;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .disk-size {
+  grid-area: size;
   text-align: right;
   color: var(--pr-sub);
   font-variant-numeric: tabular-nums;
@@ -1290,13 +1531,24 @@ onMounted(() => load())
   .monitor-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
 
-  .md-body {
-    grid-template-columns: repeat(3, 110px) minmax(180px, 1fr);
+@media (max-width: 640px) {
+  .server-card {
+    padding: 14px;
+  }
+
+  .sc-fields {
+    grid-template-columns: minmax(0, 1fr) 64px;
+    gap: 10px 12px;
+  }
+
+  .sc-actions {
+    gap: 2px 12px;
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 360px) {
   .md-body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

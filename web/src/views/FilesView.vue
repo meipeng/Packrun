@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -54,6 +54,8 @@ const uploadName = ref('')
 /** 本批上传的已完成数 / 总数（拖入多个文件时排队串行上传） */
 const uploadDone = ref(0)
 const uploadTotal = ref(0)
+/** 浏览器已把请求体发完、正在等待服务端写入远端文件（此时不再误报 100% 卡住） */
+const uploadWriting = ref(false)
 const uploadLabel = computed(() => {
   if (!uploadName.value) return ''
   if (uploadTotal.value > 1) return `${uploadName.value}（${uploadDone.value}/${uploadTotal.value}）`
@@ -119,6 +121,59 @@ function sortEntries(list: FileEntry[]): FileEntry[] {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
     return a.name.localeCompare(b.name)
   })
+}
+
+// ---------- 文件列表排序（点击表头：名称/大小/权限/修改时间） ----------
+
+type FileSortKey = 'name' | 'size' | 'mode' | 'modTime'
+type FileSortOrder = 'ascending' | 'descending'
+
+const sortKey = ref<FileSortKey>('name')
+const sortOrder = ref<FileSortOrder>('ascending')
+
+function compareName(a: FileEntry, b: FileEntry): number {
+  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+}
+
+function compareEntry(a: FileEntry, b: FileEntry, key: FileSortKey): number {
+  switch (key) {
+    case 'size':
+      // 目录没有可比较的实际大小（展示为 —），组内保持名称升序
+      if (a.isDir && b.isDir) return 0
+      return (a.size || 0) - (b.size || 0)
+    case 'mode':
+      return a.mode.localeCompare(b.mode)
+    case 'modTime': {
+      const ta = new Date(a.modTime).getTime()
+      const tb = new Date(b.modTime).getTime()
+      return (Number.isFinite(ta) ? ta : 0) - (Number.isFinite(tb) ? tb : 0)
+    }
+    default:
+      return compareName(a, b)
+  }
+}
+
+/** 目录始终排在文件之前，组内按当前列与方向排序，同值按名称升序稳定排序 */
+const sortedEntries = computed<FileEntry[]>(() => {
+  const sign = sortOrder.value === 'ascending' ? 1 : -1
+  return [...entries.value].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    const r = compareEntry(a, b, sortKey.value)
+    if (r !== 0) return r * sign
+    return compareName(a, b)
+  })
+})
+
+function onSortChange(payload: { prop?: string; order?: FileSortOrder | null }) {
+  const key = payload.prop
+  if (!payload.order || (key !== 'name' && key !== 'size' && key !== 'mode' && key !== 'modTime')) {
+    // 取消排序时回到默认：名称升序
+    sortKey.value = 'name'
+    sortOrder.value = 'ascending'
+    return
+  }
+  sortKey.value = key
+  sortOrder.value = payload.order
 }
 
 function joinPath(dir: string, name: string): string {
@@ -428,6 +483,106 @@ function saveEdit() {
   })
 }
 
+// ---------- 目录树 / 文件列表 左右分栏（可拖拽调整宽度） ----------
+
+const DEFAULT_TREE_RATIO = 0.2
+const MIN_TREE_RATIO = 0.1
+const MAX_TREE_RATIO = 0.45
+const TREE_HANDLE_WIDTH = 12
+const TREE_STORAGE_KEY = 'packrun.files.treeRatio'
+
+const filesBodyRef = ref<HTMLElement | null>(null)
+const treeRatio = ref(DEFAULT_TREE_RATIO)
+const treeResizing = ref(false)
+let treeResizeStartX = 0
+let treeResizeStartRatio = DEFAULT_TREE_RATIO
+let treeResizeTrackWidth = 1
+
+function clampTreeRatio(ratio: number): number {
+  return Math.min(MAX_TREE_RATIO, Math.max(MIN_TREE_RATIO, ratio))
+}
+
+function loadTreeRatio() {
+  try {
+    const raw = localStorage.getItem(TREE_STORAGE_KEY)
+    if (!raw) return
+    const v = Number(raw)
+    if (Number.isFinite(v)) treeRatio.value = clampTreeRatio(v)
+  } catch {
+    /* 忽略本地布局偏好读取失败 */
+  }
+}
+
+function resetTreeRatio() {
+  treeRatio.value = DEFAULT_TREE_RATIO
+}
+
+watch(treeRatio, (v) => {
+  try {
+    localStorage.setItem(TREE_STORAGE_KEY, String(v))
+  } catch {
+    /* 忽略本地布局偏好保存失败 */
+  }
+})
+
+const filesBodyStyle = computed(() => ({
+  '--files-tree-pct': `${(treeRatio.value * 100).toFixed(2)}%`,
+}))
+
+function onTreePointerDown(e: PointerEvent) {
+  if (e.button !== 0) return
+  const body = filesBodyRef.value
+  if (!body) return
+  e.preventDefault()
+  treeResizing.value = true
+  treeResizeStartX = e.clientX
+  treeResizeStartRatio = treeRatio.value
+  treeResizeTrackWidth = Math.max(1, body.getBoundingClientRect().width - TREE_HANDLE_WIDTH)
+  try {
+    ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
+  } catch {
+    /* 某些环境不支持 pointer capture，退化为普通事件 */
+  }
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
+}
+
+function onTreePointerMove(e: PointerEvent) {
+  if (!treeResizing.value) return
+  const delta = e.clientX - treeResizeStartX
+  treeRatio.value = clampTreeRatio(treeResizeStartRatio + delta / treeResizeTrackWidth)
+}
+
+function stopTreeResize(e?: PointerEvent) {
+  if (!treeResizing.value) return
+  treeResizing.value = false
+  document.body.style.cursor = ''
+  document.body.style.userSelect = ''
+  if (e) {
+    try {
+      ;(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId)
+    } catch {
+      /* 忽略未捕获的指针 */
+    }
+  }
+}
+
+function onTreeKeydown(e: KeyboardEvent) {
+  const step = 0.02
+  if (e.key === 'ArrowLeft') {
+    e.preventDefault()
+    treeRatio.value = clampTreeRatio(treeRatio.value - step)
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault()
+    treeRatio.value = clampTreeRatio(treeRatio.value + step)
+  } else if (e.key === 'Home') {
+    e.preventDefault()
+    resetTreeRatio()
+  }
+}
+
+loadTreeRatio()
+
 // ---------- 上传：按钮选择与拖拽共用串行队列 ----------
 
 interface UploadTask {
@@ -452,7 +607,11 @@ function sendUpload(task: UploadTask, otp?: string) {
   return filesApi.upload(id, target, task.file, {
     otp,
     onProgress: (loaded) => {
-      if (size > 0) uploadPct.value = Math.min(100, Math.round((loaded / size) * 100))
+      if (size > 0) {
+        // 传输阶段最多显示 99%，响应返回后才算 100%：避免大文件在服务端写远端期间看起来卡死
+        uploadPct.value = Math.min(99, Math.round((loaded / size) * 100))
+        if (loaded >= size) uploadWriting.value = true
+      }
     },
   })
 }
@@ -470,6 +629,7 @@ async function runUploadQueue() {
       const task = uploadQueue.shift()!
       uploadName.value = task.file.name
       uploadPct.value = 0
+      uploadWriting.value = false
       uploadDone.value = uploadTotal.value - uploadQueue.length
       try {
         try {
@@ -484,6 +644,8 @@ async function runUploadQueue() {
             throw e
           }
         }
+        uploadWriting.value = false
+        uploadPct.value = 100
         okCount++
         dirty = true
       } catch (e: any) {
@@ -503,6 +665,7 @@ async function runUploadQueue() {
     uploading.value = false
     uploadPct.value = 0
     uploadName.value = ''
+    uploadWriting.value = false
     uploadTotal.value = 0
     uploadDone.value = 0
   }
@@ -600,6 +763,12 @@ function preventWindowFileDrop(e: DragEvent) {
   }
 }
 
+/** 在新标签页打开浏览器终端，保留当前文件页 */
+function openTerminal() {
+  const { href } = router.resolve(`/servers/${id}/terminal`)
+  window.open(href, '_blank', 'noopener')
+}
+
 onMounted(async () => {
   window.addEventListener('dragover', preventWindowFileDrop)
   window.addEventListener('drop', preventWindowFileDrop)
@@ -628,7 +797,7 @@ onBeforeUnmount(() => {
         <el-tag v-if="server" :type="server.env === 'prod' ? 'danger' : 'info'" size="small">
           {{ server.env === 'prod' ? '生产' : server.env === 'test' ? '测试' : '开发' }}
         </el-tag>
-        <el-button v-if="server" link type="primary" @click="router.push(`/servers/${id}/terminal`)">打开终端</el-button>
+        <el-button v-if="server" link type="primary" @click="openTerminal">打开终端</el-button>
       </div>
 
       <el-breadcrumb separator="/" class="crumbs">
@@ -647,7 +816,17 @@ onBeforeUnmount(() => {
           :on-change="onUploadChange"
         >
           <el-button type="primary" :icon="UploadIcon" :loading="uploading">
-            {{ uploading ? (uploadTotal > 1 ? `上传中 ${uploadDone}/${uploadTotal}` : `上传 ${uploadPct}%`) : '上传' }}
+            {{
+              uploading
+                ? uploadWriting
+                  ? uploadTotal > 1
+                    ? `写入中 ${uploadDone}/${uploadTotal}`
+                    : '写入远端…'
+                  : uploadTotal > 1
+                    ? `上传中 ${uploadDone}/${uploadTotal}`
+                    : `上传 ${uploadPct}%`
+                : '上传'
+            }}
           </el-button>
         </el-upload>
       </div>
@@ -662,8 +841,10 @@ onBeforeUnmount(() => {
     />
 
     <div
+      ref="filesBodyRef"
       class="files-body"
-      :class="{ 'drag-active': dragActive }"
+      :class="{ 'drag-active': dragActive, resizing: treeResizing }"
+      :style="filesBodyStyle"
       @dragenter="onDragEnter"
       @dragover="onDragOver"
       @dragleave="onDragLeave"
@@ -705,9 +886,36 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
+      <div
+        class="files-split-handle"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整目录树与文件列表宽度"
+        :aria-valuemin="Math.round(MIN_TREE_RATIO * 100)"
+        :aria-valuemax="Math.round(MAX_TREE_RATIO * 100)"
+        :aria-valuenow="Math.round(treeRatio * 100)"
+        tabindex="0"
+        title="拖拽调整目录树与文件列表宽度，双击恢复默认"
+        @pointerdown="onTreePointerDown"
+        @pointermove="onTreePointerMove"
+        @pointerup="stopTreeResize"
+        @pointercancel="stopTreeResize"
+        @dblclick="resetTreeRatio"
+        @keydown="onTreeKeydown"
+      >
+        <span class="files-split-grip" aria-hidden="true"><i></i><i></i><i></i></span>
+      </div>
+
       <div class="files-table pr-card">
-        <el-table v-loading="loading" :data="entries" size="default" empty-text="目录为空">
-          <el-table-column label="名称" min-width="220">
+        <el-table
+          v-loading="loading"
+          :data="sortedEntries"
+          size="default"
+          empty-text="目录为空"
+          :default-sort="{ prop: 'name', order: 'ascending' }"
+          @sort-change="onSortChange"
+        >
+          <el-table-column label="名称" prop="name" min-width="200" sortable="custom">
             <template #default="{ row }">
               <span class="file-name" :class="{ dir: row.isDir }" @click="enter(row)">
                 <el-icon v-if="row.isDir" color="#e6a23c"><Folder /></el-icon>
@@ -715,18 +923,18 @@ onBeforeUnmount(() => {
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="大小" width="110">
+          <el-table-column label="大小" prop="size" width="98" sortable="custom">
             <template #default="{ row }">{{ fmtSize(row) }}</template>
           </el-table-column>
-          <el-table-column label="权限" width="150">
+          <el-table-column label="权限" prop="mode" width="130" sortable="custom">
             <template #default="{ row }">
               <span class="pr-mono">{{ row.mode }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="修改时间" width="180">
+          <el-table-column label="修改时间" prop="modTime" width="166" sortable="custom">
             <template #default="{ row }">{{ fmtTime(row.modTime) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="280" class-name="nowrap-col">
+          <el-table-column label="操作" width="212" class-name="nowrap-col">
             <template #default="{ row }">
               <el-button v-if="isEditable(row)" link type="primary" :icon="EditPen" @click="openEdit(row)">编辑</el-button>
               <el-button v-if="!row.isDir" link type="primary" :icon="Download" @click="download(row)">下载</el-button>
@@ -834,9 +1042,76 @@ onBeforeUnmount(() => {
 .files-body {
   position: relative;
   display: grid;
-  grid-template-columns: clamp(168px, 20vw, 256px) minmax(0, 1fr);
-  gap: 12px;
-  align-items: start;
+  grid-template-columns: minmax(120px, var(--files-tree-pct, 20%)) 12px minmax(0, 1fr);
+  gap: 0;
+  align-items: stretch;
+}
+
+.files-split-handle {
+  position: relative;
+  align-self: stretch;
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+}
+
+.files-split-handle::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  background: var(--pr-line);
+  transform: translateX(-50%);
+  transition: background-color 0.15s ease;
+}
+
+.files-split-handle:hover::before,
+.files-split-handle:focus-visible::before,
+.files-body.resizing .files-split-handle::before {
+  background: var(--pr-brand);
+}
+
+.files-split-grip {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 10px 3px;
+  border: 1px solid var(--pr-line);
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.files-split-grip i {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: #b3bac7;
+  transition: background-color 0.15s ease;
+}
+
+.files-split-handle:hover .files-split-grip,
+.files-split-handle:focus-visible .files-split-grip,
+.files-body.resizing .files-split-grip {
+  border-color: var(--pr-brand);
+  box-shadow: 0 1px 4px rgba(47, 107, 255, 0.22);
+}
+
+.files-split-handle:hover .files-split-grip i,
+.files-split-handle:focus-visible .files-split-grip i,
+.files-body.resizing .files-split-grip i {
+  background: var(--pr-brand);
 }
 
 .files-body.drag-active {
@@ -877,6 +1152,7 @@ onBeforeUnmount(() => {
 }
 
 .files-tree {
+  align-self: start;
   padding: 10px 8px 12px;
   position: sticky;
   top: 8px;
@@ -973,19 +1249,95 @@ onBeforeUnmount(() => {
 }
 
 .files-table {
-  padding: 6px 8px;
+  align-self: start;
+  padding: 4px 6px;
   min-width: 0;
+}
+
+/* 目录表格紧凑排版：小一号字体 + 收紧单元格内边距 */
+.files-table :deep(.el-table) {
+  font-size: 12px;
+}
+
+.files-table :deep(.el-table .el-table__cell) {
+  padding: 4px 0;
+}
+
+.files-table :deep(.el-table .cell) {
+  padding: 0 8px;
+  line-height: 18px;
+  font-size: 12px;
+}
+
+.files-table :deep(.el-table th.el-table__cell .cell) {
+  font-size: 12px;
+  font-weight: 600;
+  /* 表头列名都很短，放开纵向裁切，让排序箭头可越过 18px 行高居中显示 */
+  overflow: visible;
 }
 
 .files-table :deep(.nowrap-col .cell) {
   white-space: nowrap;
 }
 
+.files-table :deep(.caret-wrapper) {
+  width: 16px;
+  height: 18px;
+  position: relative;
+}
+
+/* 上/下箭头各为独立的 10×5 实心三角：上箭头占 y=1..6，下箭头占 y=12..17，
+   中间留 6px 间隙，避免首尾相接被看成菱形 */
+.files-table :deep(.sort-caret) {
+  left: 3px;
+  width: 0;
+  height: 0;
+  border: 5px solid transparent;
+}
+
+.files-table :deep(.sort-caret.ascending) {
+  top: -4px;
+  border-bottom-color: #c0c4cc;
+}
+
+.files-table :deep(.sort-caret.descending) {
+  bottom: -4px;
+  border-top-color: #c0c4cc;
+}
+
+/* 当前排序列：仅激活方向显示品牌蓝，另一方向保持灰色 */
+.files-table :deep(.el-table__cell.ascending .sort-caret.ascending) {
+  border-bottom-color: var(--pr-brand);
+}
+
+.files-table :deep(.el-table__cell.descending .sort-caret.descending) {
+  border-top-color: var(--pr-brand);
+}
+
+.files-table :deep(.el-table .el-button) {
+  height: auto;
+  padding: 0;
+  font-size: 11px;
+}
+
+.files-table :deep(.el-table .el-button + .el-button) {
+  margin-left: 8px;
+}
+
+.files-table :deep(.el-table .el-button .el-icon) {
+  font-size: 11px;
+}
+
 .file-name {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   cursor: default;
+  line-height: 18px;
+}
+
+.file-name > .el-icon {
+  font-size: 14px;
 }
 
 .file-name.dir {
