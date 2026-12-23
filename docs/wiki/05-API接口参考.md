@@ -88,7 +88,9 @@
 | GET | `/api/v1/servers/:id/terminal/ws?token=&otp=` | admin/deployer + 数据范围 | 浏览器终端 WebSocket（token 走 query，prod 需 otp） |
 | GET | `/api/v1/servers/:id/files?path=` | admin/deployer + 数据范围 | SFTP 列目录 |
 | GET | `/api/v1/servers/:id/files/download?path=` | admin/deployer + 数据范围 | SFTP 流式下载（审计 file.download） |
+| GET | `/api/v1/servers/:id/files/read?path=` | admin/deployer + 数据范围 | 在线编辑读取文本内容（≤256KB；审计 file.read） |
 | POST | `/api/v1/servers/:id/files/upload` | admin/deployer + 数据范围（prod 需 otp） | SFTP 上传（审计 file.upload） |
+| POST | `/api/v1/servers/:id/files/write` | admin/deployer + 数据范围（prod 需 otp） | 在线编辑保存（整文件覆盖；审计 file.edit） |
 | POST | `/api/v1/servers/:id/files/mkdir` | admin/deployer + 数据范围（prod 需 otp） | 新建目录（审计 file.mkdir） |
 | POST | `/api/v1/servers/:id/files/rename` | admin/deployer + 数据范围（prod 需 otp） | 重命名（审计 file.rename） |
 | POST | `/api/v1/servers/:id/files/delete` | admin/deployer + 数据范围（prod 需 otp） | 删除（recursive 递归；审计 file.delete） |
@@ -439,7 +441,7 @@
 }
 ```
 
-校验：名称仅 `A-Za-z0-9._-`；环境 `dev/test/prod`；认证方式 `key/password`；
+校验：名称仅 `A-Za-z0-9._-` 与中文汉字；环境 `dev/test/prod`；认证方式 `key/password`；
 凭据必须以 `env:` 或 `file:` 开头；端口默认 22、并发默认 1。
 
 ### 6.3 检测与指标
@@ -505,7 +507,13 @@
 
 - 浏览器 WebSocket 无法自定义 Authorization 头，token 走 query；服务端校验与
   `Authorization` 完全一致（ParseToken → 用户存在 → TokenVersion → active），
-  改密/禁用即时失效。握手来源按 `server.allowed_origins` 白名单校验（无 Origin 仅 debug 放行）。
+  改密/禁用即时失效。握手来源：同源（Origin host == 请求 Host）始终放行；跨源按
+  `server.allowed_origins` 白名单校验；无 Origin 仅 debug 放行。
+- 生产环境（`env=prod`）口令校验：缺失 `otp` 仍返回 `401 {code:1428}`；携带 `otp`
+  但在升级后校验失败（无效/已过期/已使用/失败锁定）时，服务端下发
+  `{"type":"closed","reason":"生产环境二次认证失败：..."}` 并关闭连接、不连接 SSH，
+  以便浏览器展示真实原因（浏览器 JS 读不到握手失败响应体），该类失败写 `terminal.open`
+  失败审计并释放会话额度。
 - 连接成功后为二进制帧（终端输入/输出）；文本帧 JSON 控制消息：
   - 上行 `{"type":"resize","cols":C,"rows":R}`：终端尺寸变化（自适应窗口后发送）；
   - 下行 `{"type":"closed","reason":"..."}`：服务端断开通知（空闲超时、SSH 断开、会话结束等）。
@@ -517,8 +525,12 @@
 
 - `GET /servers/:id/files?path=` → `{path, entries:[{name,size,mode,modTime,isDir}]}`；
 - `GET /servers/:id/files/download?path=` → `application/octet-stream` 流式响应；
+- `GET /servers/:id/files/read?path=` → `{path, content, size}`；仅支持 ≤256KB 的
+  UTF-8 文本文件（含 NUL 字节或非法 UTF-8 判为二进制拒绝），目录/超限分别返回 400/413；
 - `POST /servers/:id/files/upload`：multipart（`path`=目标文件完整绝对路径、`file`、
   `otp`），受 `remote.upload_max_mb`（默认 200MB）限制，超限 413；写入失败自动清理远端残留；
+- `POST /servers/:id/files/write`：`{path, content, otp}`，在线编辑整文件覆盖保存，
+  content 上限 256KB（超限 413）；
 - `POST /servers/:id/files/mkdir`：`{path, otp}`；
 - `POST /servers/:id/files/rename`：`{from, to, otp}`；
 - `POST /servers/:id/files/delete`：`{path, recursive, otp}`；`recursive=true` 时递归删除
@@ -526,7 +538,7 @@
 - 路径校验：拒 NUL、必须绝对路径、`path.Clean` 后仍为绝对路径；越界防护由 SSH 账号
   自身的权限边界约束（与手工登录该服务器等价）。
 - 每请求独立 SFTP 拨号（与 ping/probe 一致），用完即关。
-- 审计：`file.download / file.upload / file.mkdir / file.rename / file.delete`，
+- 审计：`file.download / file.read / file.upload / file.edit / file.mkdir / file.rename / file.delete`，
   target 记 `服务器名:路径`。
 
 ## 7. 目录接口

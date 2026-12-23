@@ -603,6 +603,118 @@ export const auditApi = {
   list: (params: Record<string, unknown>) => get<Page<AuditLog>>('/audit', params),
 }
 
+// ---------- 数据库（MySQL / PostgreSQL / Oracle / 达梦 / SQL Server 连接与 SQL 查询编辑） ----------
+
+export type DatabaseDialect = 'mysql' | 'postgres' | 'oracle' | 'dm' | 'sqlserver'
+
+export interface DatabaseConnection {
+  id: number
+  name: string
+  type: DatabaseDialect | string
+  host: string
+  port: number
+  username: string
+  database: string
+  remark: string
+  hasPassword: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface DatabaseColumn {
+  name: string
+  dataType: string
+  logicalType?: string
+  columnType?: string
+  nullable: boolean
+  primaryKey: boolean
+  autoIncrement?: boolean
+  sequence?: string
+  generated?: boolean
+  binary?: boolean
+  readOnly: boolean
+}
+
+export interface DatabaseQueryResult {
+  columns: DatabaseColumn[]
+  rows: unknown[][]
+  rowCount: number
+  truncated: boolean
+  affectedRows: number
+  lastInsertId: number
+  elapsedMs: number
+  statementType: string
+  editable: boolean
+  editableReason: string
+  table: string
+  database: string
+  primaryKeys: string[]
+}
+
+export interface DatabaseChanges {
+  database: string
+  table: string
+  updates: { keys: Record<string, unknown>; changes: Record<string, unknown> }[]
+  inserts: Record<string, unknown>[]
+  deletes: { keys: Record<string, unknown> }[]
+}
+
+export interface DatabaseStatementSet {
+  updates: string[]
+  inserts: string[]
+  deletes: string[]
+}
+
+export interface DatabaseApplyResult {
+  updated: number
+  inserted: number
+  deleted: number
+  statements: DatabaseStatementSet
+}
+
+export interface DatabaseStatementOutcome {
+  sql: string
+  status: 'success' | 'error' | string
+  statementType: string
+  result?: DatabaseQueryResult
+  error?: string
+  elapsedMs: number
+}
+
+export interface DatabaseBatchResult {
+  statements: DatabaseStatementOutcome[]
+  total: number
+  succeeded: number
+  failed: number
+  elapsedMs: number
+  mode?: 'parallel' | 'sequential' | string
+}
+
+export const databaseApi = {
+  list: () => get<DatabaseConnection[]>('/databases'),
+  create: (data: Record<string, unknown>) => post<DatabaseConnection>('/databases', data),
+  update: (id: number, data: Record<string, unknown>) => put<DatabaseConnection>(`/databases/${id}`, data),
+  remove: (id: number) => del<{ deleted: boolean }>(`/databases/${id}`),
+  test: (id: number) => post<{ version: string; elapsedMs: number }>(`/databases/${id}/test`),
+  testConfig: (data: Record<string, unknown>) =>
+    post<{ version: string; elapsedMs: number }>('/databases/test-connection', data),
+  schemas: (id: number) => get<string[]>(`/databases/${id}/schemas`),
+  tables: (id: number, database?: string) => get<string[]>(`/databases/${id}/tables`, { database }),
+  columns: (id: number, database: string | undefined, table: string) =>
+    get<DatabaseColumn[]>(`/databases/${id}/columns`, { database, table }),
+  query: (id: number, data: { database?: string; sql: string; limit?: number; offset?: number }) =>
+    post<DatabaseQueryResult>(`/databases/${id}/query`, data),
+  queryBatch: (
+    id: number,
+    data: { database?: string; sql: string; limit?: number; mode?: 'parallel' | 'sequential' },
+    config?: Record<string, unknown>,
+  ) => post<DatabaseBatchResult>(`/databases/${id}/query/batch`, data, config),
+  previewChanges: (id: number, data: DatabaseChanges) =>
+    post<DatabaseStatementSet>(`/databases/${id}/changes/preview`, data),
+  applyChanges: (id: number, data: DatabaseChanges) =>
+    post<DatabaseApplyResult>(`/databases/${id}/changes/apply`, data),
+}
+
 export const userApi = {
   list: () => get<User[]>('/users'),
   create: (data: Record<string, unknown>) => post<User>('/users', data),
@@ -668,6 +780,12 @@ export function terminalWSUrl(serverId: number, otp?: string): string {
 export const filesApi = {
   list: (serverId: number, path: string) =>
     get<{ path: string; entries: FileEntry[] }>(`/servers/${serverId}/files`, { path }),
+  /** 在线编辑：读取文本文件内容（仅限上限内的 UTF-8 文本文件） */
+  read: (serverId: number, path: string) =>
+    get<{ path: string; content: string; size: number }>(`/servers/${serverId}/files/read`, { path }),
+  /** 在线编辑：整文件覆盖保存 */
+  write: (serverId: number, path: string, content: string, otp?: string) =>
+    post<{ path: string; size: number }>(`/servers/${serverId}/files/write`, { path, content, otp }),
   /** blob 下载：axios 携带 Authorization，响应为二进制流 */
   download: async (serverId: number, path: string): Promise<Blob> => {
     const res = await http.get(`/servers/${serverId}/files/download`, {

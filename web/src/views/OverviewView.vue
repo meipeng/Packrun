@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { overviewApi, type Overview } from '@/api'
 import { useAuthStore } from '@/stores/auth'
-import { envMeta, memPct, parseDirUsage, rootDiskPct, serverStatusMeta } from '@/utils/status'
+import { envMeta, loadPct, memPct, parseDirUsage, rootDiskPct, serverStatusMeta } from '@/utils/status'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -49,6 +49,11 @@ function fmtMB(mb: number) {
   if (!mb) return '0 MB'
   if (mb >= 1024) return `${(mb / 1024).toFixed(mb >= 10240 ? 0 : 1)} GB`
   return `${mb} MB`
+}
+
+/** 服务器资源表：MB 统一换算为 GB（保留 1 位小数） */
+function fmtGB(mb: number) {
+  return (mb / 1024).toFixed(1)
 }
 
 function uptimeText(sec?: number) {
@@ -188,7 +193,7 @@ onBeforeUnmount(() => {
         </el-table-column>
         <el-table-column label="负载" width="90">
           <template #default="{ row }">
-            <span v-if="row.metric?.status === 'online'">{{ row.metric.load1.toFixed(2) }}</span>
+            <span v-if="row.metric?.status === 'online' && loadPct(row.metric) != null">{{ loadPct(row.metric) }}%</span>
             <span v-else class="na">—</span>
           </template>
         </el-table-column>
@@ -198,7 +203,7 @@ onBeforeUnmount(() => {
               <div class="bar-line">
                 <el-progress :percentage="memPct(row.metric) ?? 0" :stroke-width="8" />
               </div>
-              <span class="bar-sub">{{ row.metric.memUsedMB }} / {{ row.metric.memTotalMB }} MB</span>
+              <span class="bar-sub">{{ fmtGB(row.metric.memUsedMB) }} / {{ fmtGB(row.metric.memTotalMB) }} GB</span>
             </template>
             <span v-else class="na">—</span>
           </template>
@@ -209,7 +214,7 @@ onBeforeUnmount(() => {
               <div class="bar-line">
                 <el-progress :percentage="rootDiskPct(row.metric) ?? 0" :stroke-width="8" />
               </div>
-              <span class="bar-sub pr-mono">{{ parseDirUsage(row.metric.dirUsage)[0].usedMB }} / {{ parseDirUsage(row.metric.dirUsage)[0].totalMB }} MB</span>
+              <span class="bar-sub pr-mono">{{ fmtGB(parseDirUsage(row.metric.dirUsage)[0].usedMB) }} / {{ fmtGB(parseDirUsage(row.metric.dirUsage)[0].totalMB) }} GB</span>
             </template>
             <span v-else class="na">—</span>
           </template>

@@ -376,14 +376,14 @@ func TestUnzipNormal(t *testing.T) {
 }
 
 func TestValidateServerName(t *testing.T) {
-	valid := []string{"app", "app-1", "web.prod_01", "A1"}
+	valid := []string{"app", "app-1", "web.prod_01", "A1", "成都市", "服务器-01"}
 	for _, name := range valid {
 		if err := ValidateServerName(name); err != nil {
 			t.Fatalf("ValidateServerName(%q) 应通过，实际 %v", name, err)
 		}
 	}
 
-	invalid := []string{"", ".", "..", "../etc", "a/b", "a b", "服务器", strings.Repeat("a", 65)}
+	invalid := []string{"", ".", "..", "../etc", "a/b", "a b", "服务器/成都", strings.Repeat("a", 65)}
 	for _, name := range invalid {
 		if err := ValidateServerName(name); err == nil {
 			t.Fatalf("ValidateServerName(%q) 应失败", name)

@@ -29,6 +29,10 @@ http.interceptors.response.use(
     return body.data
   },
   (error) => {
+    // 主动取消（如停止 SQL 执行）保留取消标记，交由调用方区分处理
+    if (axios.isCancel(error) || error.code === 'ERR_CANCELED' || error.name === 'CanceledError') {
+      return Promise.reject(Object.assign(new Error('已取消请求'), { canceled: true, code: 'ERR_CANCELED' }))
+    }
     const status = error.response?.status
     const body = error.response?.data
     const code = body?.code

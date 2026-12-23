@@ -184,6 +184,7 @@ Nginx / SSH 反向隧道仅在需要 HTTPS 域名、公网穿透或独立限流�
 ```bash
 ./start.sh                 # 后台启动（默认；日志/PID 在 server/data/ 下）
 ./start.sh --stop          # 停止后台实例（--status 看状态，--log 跟日志）
+./start.sh --restart       # 重启后台实例（先停后起，一条命令完成；网页终端断开也不会中断重启）
 ./start.sh --foreground    # 前台启动，适合 systemd / supervisor 托管
 ./start.sh --print-nginx   # 按当前子路径打印 Nginx location 配置
 ```

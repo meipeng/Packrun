@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pkg/sftp"
@@ -41,6 +43,10 @@ func (r *realSFTP) OpenWriter(p string) (io.WriteCloser, error) { return r.Clien
 // sftpDialOverride 仅测试注入：替换默认的 DialSSH+sftp.NewClient 拨号链路，
 // 让 handler 的鉴权/审计/错误映射可在无真实 SSH 的环境下验证。
 type sftpDialOverride func(*model.Server) (sftpClient, func(), error)
+
+// fileEditMaxBytes 在线编辑支持的最大文件体积（读取与保存一致）；
+// 超过上限请下载后本地编辑再上传。
+const fileEditMaxBytes = 256 << 10
 
 // fileEntry 目录列表条目（SFTP 层面的元数据）。
 type fileEntry struct {
@@ -222,6 +228,129 @@ func (a *App) downloadServerFile(c *gin.Context) {
 	_, copyErr := io.Copy(c.Writer, rc)
 	a.audit(c, "file.download", srv.Name+":"+p, map[bool]string{true: "ok", false: "fail"}[copyErr == nil],
 		"", "下载文件（"+strconv.FormatInt(info.Size(), 10)+" 字节）", false)
+}
+
+// readServerFile GET /servers/:id/files/read?path= — 读取文本文件内容用于在线编辑。
+// 仅允许上限内的 UTF-8 文本文件（拒绝 NUL 字节），二进制/超大文件提示走下载。
+func (a *App) readServerFile(c *gin.Context) {
+	srv, okSrv := a.loadScopedServer(c)
+	if !okSrv {
+		return
+	}
+	if !a.requireSSHExecutor(c) {
+		return
+	}
+	p, err := sanitizeRemotePath(c.Query("path"))
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	sc, closeSFTP, err := a.dialServerSFTP(srv)
+	if err != nil {
+		badRequest(c, "SFTP 连接失败："+err.Error())
+		return
+	}
+	defer closeSFTP()
+
+	info, err := sc.Stat(p)
+	if err != nil {
+		status, msg := mapSFTPError(err)
+		fail(c, status, CodeBadRequest, msg)
+		return
+	}
+	if info.IsDir() {
+		badRequest(c, "不能编辑目录")
+		return
+	}
+	if info.Size() > fileEditMaxBytes {
+		fail(c, http.StatusRequestEntityTooLarge, CodeBadRequest, "文件超过在线编辑上限 256 KB，请下载后编辑再上传")
+		return
+	}
+	rc, err := sc.OpenReader(p)
+	if err != nil {
+		badRequest(c, "打开远端文件失败："+err.Error())
+		return
+	}
+	defer rc.Close()
+
+	data, readErr := io.ReadAll(io.LimitReader(rc, fileEditMaxBytes+1))
+	if readErr != nil {
+		badRequest(c, "读取远端文件失败："+readErr.Error())
+		return
+	}
+	if len(data) > fileEditMaxBytes {
+		fail(c, http.StatusRequestEntityTooLarge, CodeBadRequest, "文件超过在线编辑上限 256 KB，请下载后编辑再上传")
+		return
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		badRequest(c, "该文件不是文本文件，无法在线编辑")
+		return
+	}
+	a.audit(c, "file.read", srv.Name+":"+p, "ok", "",
+		"读取文件内容（"+strconv.Itoa(len(data))+" 字节）", false)
+	ok(c, gin.H{"path": p, "content": string(data), "size": len(data)})
+}
+
+type fileContentReq struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	OTP     string `json:"otp"`
+}
+
+// writeServerFile POST /servers/:id/files/write — 在线编辑保存（整文件覆盖）。
+func (a *App) writeServerFile(c *gin.Context) {
+	srv, okSrv := a.loadScopedServer(c)
+	if !okSrv {
+		return
+	}
+	if !a.requireSSHExecutor(c) {
+		return
+	}
+	var req fileContentReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		badRequest(c, "参数不合法")
+		return
+	}
+	if !a.verifyFilesOTP(c, srv, req.OTP) {
+		return
+	}
+	p, err := sanitizeRemotePath(req.Path)
+	if err != nil {
+		badRequest(c, err.Error())
+		return
+	}
+	if len(req.Content) > fileEditMaxBytes {
+		fail(c, http.StatusRequestEntityTooLarge, CodeBadRequest, "文件超过在线编辑上限 256 KB，请下载后编辑再上传")
+		return
+	}
+	sc, closeSFTP, err := a.dialServerSFTP(srv)
+	if err != nil {
+		badRequest(c, "SFTP 连接失败："+err.Error())
+		return
+	}
+	defer closeSFTP()
+
+	wc, err := sc.OpenWriter(p)
+	if err != nil {
+		badRequest(c, "写入远端文件失败："+err.Error())
+		return
+	}
+	n, writeErr := io.WriteString(wc, req.Content)
+	closeErr := wc.Close()
+	if writeErr != nil || closeErr != nil {
+		msg := "保存失败"
+		if writeErr != nil {
+			msg = "保存失败：" + writeErr.Error()
+		} else if closeErr != nil {
+			msg = "保存落盘失败：" + closeErr.Error()
+		}
+		a.audit(c, "file.edit", srv.Name+":"+p, "fail", "", msg, false)
+		fail(c, http.StatusBadRequest, CodeBadRequest, msg)
+		return
+	}
+	a.audit(c, "file.edit", srv.Name+":"+p, "ok", "",
+		"在线编辑（"+strconv.Itoa(n)+" 字节）", srv.Env == model.EnvProd)
+	ok(c, gin.H{"path": p, "size": n})
 }
 
 // uploadServerFile POST /servers/:id/files/upload — multipart 上传。

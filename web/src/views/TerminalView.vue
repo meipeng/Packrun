@@ -42,18 +42,28 @@ function needOTP(): boolean {
 
 function connect(otp?: string) {
   if (disposed) return
+  // 丢弃旧连接：摘掉回调，避免旧 socket 迟到的 close/error 覆盖新连接的状态
+  const prev = ws
+  ws = null
+  if (prev) {
+    prev.onopen = prev.onmessage = prev.onerror = prev.onclose = null
+    if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) prev.close()
+  }
   status.value = 'connecting'
   statusText.value = needOTP() && otp ? '口令校验中…' : '正在连接…'
+  let socket: WebSocket
   try {
-    ws = new WebSocket(terminalWSUrl(id, otp))
+    socket = new WebSocket(terminalWSUrl(id, otp))
   } catch (e: any) {
     status.value = 'error'
     statusText.value = '无法建立连接：' + (e?.message || '未知错误')
     return
   }
-  ws.binaryType = 'arraybuffer'
+  ws = socket
+  socket.binaryType = 'arraybuffer'
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (ws !== socket) return
     status.value = 'connected'
     statusText.value = '已连接'
     term?.focus()
@@ -61,7 +71,8 @@ function connect(otp?: string) {
     sendResize()
   }
 
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (ws !== socket) return
     if (typeof ev.data === 'string') {
       // 控制帧：JSON
       try {
@@ -79,20 +90,26 @@ function connect(otp?: string) {
     term?.write(new Uint8Array(ev.data as ArrayBuffer))
   }
 
-  ws.onclose = () => {
-    if (status.value !== 'closed') {
+  socket.onerror = () => {
+    if (ws !== socket) return
+    status.value = 'error'
+    // 浏览器拿不到握手失败的响应体：常见原因是登录过期、来源被拒或生产口令错误
+    statusText.value = needOTP() && !otp
+      ? '连接被拒绝：生产环境需要 6 位动态口令（或口令已失效）'
+      : '连接失败：请检查登录状态、访问来源与网络，必要时重新登录'
+  }
+
+  socket.onclose = () => {
+    if (ws !== socket) return
+    ws = null
+    // 握手失败会先触发 error 再触发 close：保留具体失败原因，不覆盖为泛化的「连接已断开」
+    if (status.value === 'connected' || status.value === 'connecting') {
       status.value = 'closed'
       statusText.value = '连接已断开'
     }
-    term?.write('\r\n\x1b[33m── 会话已断开（可点击「重新连接」） ──\x1b[0m\r\n')
-  }
-
-  ws.onerror = () => {
-    status.value = 'error'
-    // 浏览器拿不到握手失败的响应体：常见原因是登录过期或生产口令错误
-    statusText.value = needOTP() && !otpInput.value
-      ? '连接被拒绝：生产环境需要 6 位动态口令'
-      : '连接失败：请检查登录状态与网络，必要时重新登录'
+    const color = status.value === 'error' ? '\x1b[31m' : '\x1b[33m'
+    const suffix = status.value === 'closed' ? '（可点击「重新连接」）' : ''
+    term?.write(`\r\n${color}── ${statusText.value}${suffix} ──\x1b[0m\r\n`)
   }
 }
 
@@ -165,11 +182,13 @@ function disconnect() {
 
 async function reconnect() {
   term?.reset()
-  if (needOTP() && !otpInput.value) {
+  if (needOTP()) {
+    // 动态口令一次性且按 30 秒窗口失效：重连必须重新输入，不能复用上次已消费的口令
+    otpInput.value = ''
     otpVisible.value = true
     return
   }
-  connect(otpInput.value || undefined)
+  connect()
 }
 
 onMounted(async () => {
@@ -227,7 +246,7 @@ onBeforeUnmount(() => {
         :closable="false"
         show-icon
         title="打开生产服务器终端需要动态口令"
-        description="请输入认证器 App 中的 6 位动态口令，校验通过后建立 SSH 会话。"
+        description="请输入认证器 App 中的 6 位动态口令，校验通过后建立 SSH 会话。口令一次性使用：登录或上次连接已用过的口令，请等认证器刷新后再输入。"
         class="otp-alert"
       />
       <el-input

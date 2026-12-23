@@ -7,6 +7,8 @@ server:
   # 对外部署子路径，默认 "/packrun"；如需域名根路径改为 "/"。
   # 需与启动脚本的 PACKRUN_BASE_PATH / Nginx location 保持一致，环境变量优先。
   base_path: "/packrun"
+  # 跨源白名单（CORS 与终端 WS 握手）。同源页面（Origin host == 请求 Host）始终放行，
+  # 同源部署无需把站点自身地址列进来；仅独立前端域名 / 开发服务器需要补充。
   allowed_origins:
     - "http://localhost:5173"
   # 仅信任本机回环代理写入的 X-Forwarded-For。

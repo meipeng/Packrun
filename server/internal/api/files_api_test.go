@@ -302,6 +302,138 @@ func TestDownloadFileStreamsAndAudits(t *testing.T) {
 	}
 }
 
+func TestReadFileReturnsContentAndRejectsNonText(t *testing.T) {
+	app, _, env := newTerminalTestEnv(t)
+	fake := newFakeSFTP()
+	injectFakeSFTP(t, app, fake)
+	srv := env.mustServer(t, "fs-read", model.EnvDev)
+	admin := env.mustUser(t, "fsread", model.RoleAdmin, "*", "active")
+	token := env.mustToken(t, admin)
+
+	conf := "server {\n  listen 80;\n}\n"
+	fake.written["/opt/nginx/nginx.conf"] = []byte(conf)
+	fake.written["/opt/nginx/logo.png"] = []byte{0x89, 'P', 'N', 'G', 0x00}
+	fake.entries["/opt/nginx"] = []os.FileInfo{
+		fakeFileInfo{name: "nginx.conf", size: int64(len(conf)), mode: 0o644},
+		fakeFileInfo{name: "logo.png", size: 5, mode: 0o644},
+		fakeFileInfo{name: "logs", isDir: true, mode: 0o755 | os.ModeDir},
+		fakeFileInfo{name: "huge.conf", size: fileEditMaxBytes + 1, mode: 0o644},
+	}
+
+	// 正常读取文本文件
+	resp, err := env.getWithToken(env.filesURL(srv.ID, "/read?path=/opt/nginx/nginx.conf"), token)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	var readResp struct {
+		Code int `json:"code"`
+		Data struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+			Size    int    `json:"size"`
+		} `json:"data"`
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err := json.Unmarshal(body, &readResp); err != nil {
+		t.Fatalf("解析响应失败: %v，响应 = %s", err, body)
+	}
+	if readResp.Code != CodeOK || readResp.Data.Content != conf || readResp.Data.Size != len(conf) {
+		t.Fatalf("读取响应不符: %s", body)
+	}
+	var log model.AuditLog
+	if err := env.db.Where("action = ?", "file.read").Order("id DESC").First(&log).Error; err != nil {
+		t.Fatalf("未找到读取审计: %v", err)
+	}
+	if log.Result != "ok" || !strings.Contains(log.Target, "nginx.conf") {
+		t.Fatalf("读取审计不符: %+v", log)
+	}
+
+	// 二进制文件（含 NUL 字节）→ 400
+	resp, err = env.getWithToken(env.filesURL(srv.ID, "/read?path=/opt/nginx/logo.png"), token)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	assertRemoteFailure(t, resp, http.StatusBadRequest, CodeBadRequest)
+	resp.Body.Close()
+
+	// 目录 → 400
+	resp, err = env.getWithToken(env.filesURL(srv.ID, "/read?path=/opt/nginx/logs"), token)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	assertRemoteFailure(t, resp, http.StatusBadRequest, CodeBadRequest)
+	resp.Body.Close()
+
+	// 超过在线编辑上限 → 413
+	resp, err = env.getWithToken(env.filesURL(srv.ID, "/read?path=/opt/nginx/huge.conf"), token)
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	assertRemoteFailure(t, resp, http.StatusRequestEntityTooLarge, CodeBadRequest)
+	resp.Body.Close()
+}
+
+func TestWriteFileSavesContentAndRequiresProdOTP(t *testing.T) {
+	app, _, env := newTerminalTestEnv(t)
+	fake := newFakeSFTP()
+	injectFakeSFTP(t, app, fake)
+	srv := env.mustServer(t, "fs-edit", model.EnvDev)
+	admin := env.mustUser(t, "fsedit", model.RoleAdmin, "*", "active")
+	token := env.mustToken(t, admin)
+
+	base := fmt.Sprintf("%s/api/v1/servers/%d/files", env.server.URL, srv.ID)
+
+	// dev 环境直接保存并审计
+	resp, err := postJSON(base+"/write", token, map[string]any{
+		"path": "/opt/nginx/nginx.conf", "content": "worker_processes 2;\n",
+	})
+	if err != nil {
+		t.Fatalf("write 失败: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("write 状态码 = %d，响应 = %s", resp.StatusCode, readRemoteBody(resp))
+	}
+	resp.Body.Close()
+	if got := string(fake.written["/opt/nginx/nginx.conf"]); got != "worker_processes 2;\n" {
+		t.Fatalf("SFTP 写入内容不符: %q", got)
+	}
+	var log model.AuditLog
+	if err := env.db.Where("action = ?", "file.edit").Order("id DESC").First(&log).Error; err != nil {
+		t.Fatalf("未找到编辑审计: %v", err)
+	}
+	if log.Result != "ok" || !strings.Contains(log.Target, "nginx.conf") {
+		t.Fatalf("编辑审计不符: %+v", log)
+	}
+
+	// 超过上限 → 413，不写入
+	oversize := strings.Repeat("A", fileEditMaxBytes+1)
+	resp, err = postJSON(base+"/write", token, map[string]any{
+		"path": "/opt/nginx/huge.conf", "content": oversize,
+	})
+	if err != nil {
+		t.Fatalf("write 超限失败: %v", err)
+	}
+	assertRemoteFailure(t, resp, http.StatusRequestEntityTooLarge, CodeBadRequest)
+	resp.Body.Close()
+	if _, ok := fake.written["/opt/nginx/huge.conf"]; ok {
+		t.Fatalf("超限内容不应写入 SFTP")
+	}
+
+	// prod 环境缺 OTP → 1428，不写入
+	prodSrv := env.mustServer(t, "fs-edit-prod", model.EnvProd)
+	resp, err = postJSON(fmt.Sprintf("%s/api/v1/servers/%d/files/write", env.server.URL, prodSrv.ID),
+		token, map[string]any{"path": "/opt/nginx/prod.conf", "content": "x"})
+	if err != nil {
+		t.Fatalf("write prod 失败: %v", err)
+	}
+	assertRemoteFailure(t, resp, http.StatusUnauthorized, CodeOTPRequired)
+	resp.Body.Close()
+	if _, ok := fake.written["/opt/nginx/prod.conf"]; ok {
+		t.Fatalf("OTP 校验失败后不应写入 SFTP")
+	}
+}
+
 func TestUploadWriteRequiresProdOTP(t *testing.T) {
 	app, _, env := newTerminalTestEnv(t)
 	fake := newFakeSFTP()

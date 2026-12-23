@@ -83,7 +83,9 @@ func NewRouter(app *App) *gin.Engine {
 		{
 			files.GET("/servers/:id/files", app.listServerFiles)
 			files.GET("/servers/:id/files/download", app.downloadServerFile)
+			files.GET("/servers/:id/files/read", app.readServerFile)
 			files.POST("/servers/:id/files/upload", app.uploadServerFile)
+			files.POST("/servers/:id/files/write", app.writeServerFile)
 			files.POST("/servers/:id/files/mkdir", app.mkdirServerFile)
 			files.POST("/servers/:id/files/rename", app.renameServerFile)
 			files.POST("/servers/:id/files/delete", app.deleteServerFile)
@@ -114,6 +116,21 @@ func NewRouter(app *App) *gin.Engine {
 		admin.PUT("/users/:id", app.updateUser)
 		admin.DELETE("/users/:id", app.deleteUser)
 		admin.POST("/users/:id/otp/reset", app.resetUserOTP)
+
+		// 数据库（Navicat 风格 SQL 查询与表格编辑），仅管理员可用
+		admin.GET("/databases", app.listDatabaseConnections)
+		admin.POST("/databases", app.createDatabaseConnection)
+		admin.POST("/databases/test-connection", app.testDatabaseConnectionConfig)
+		admin.PUT("/databases/:id", app.updateDatabaseConnection)
+		admin.DELETE("/databases/:id", app.deleteDatabaseConnection)
+		admin.POST("/databases/:id/test", app.testDatabaseConnection)
+		admin.GET("/databases/:id/schemas", app.listDatabaseSchemas)
+		admin.GET("/databases/:id/tables", app.listDatabaseTables)
+		admin.GET("/databases/:id/columns", app.listDatabaseColumns)
+		admin.POST("/databases/:id/query", app.queryDatabase)
+		admin.POST("/databases/:id/query/batch", app.queryDatabaseBatch)
+		admin.POST("/databases/:id/changes/preview", app.previewDatabaseChanges)
+		admin.POST("/databases/:id/changes/apply", app.applyDatabaseChanges)
 	}
 
 	// 审计：管理员与审计员

@@ -64,7 +64,7 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		&model.User{}, &model.RecoveryCode{}, &model.Server{}, &model.Directory{}, &model.Script{},
 		&model.Package{}, &model.Task{}, &model.TaskStep{}, &model.TaskScript{}, &model.AuditLog{},
 		&model.Project{}, &model.ProjectDirectory{}, &model.ProjectMember{},
-		&model.ServerMetric{}, &model.AlertDedup{},
+		&model.ServerMetric{}, &model.AlertDedup{}, &model.DatabaseConnection{},
 	); err != nil {
 		return nil, err
 	}

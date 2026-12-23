@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,12 +66,19 @@ func (t *terminalSessions) release(userID uint) {
 	t.count[userID]--
 }
 
-// wsOriginAllowed WS 握手来源校验：与 server.allowed_origins 白名单对齐。
-// 浏览器发起的 WS 一定带 Origin；无 Origin 的非浏览器客户端仅在 debug 模式放行。
-func wsOriginAllowed(origin string, allowed []string, allowEmpty bool) bool {
+// wsOriginAllowed WS 握手来源校验：
+//  1. 同源请求（Origin 的 host 与本次请求的 Host 一致）始终放行 —— 浏览器发起 WS
+//     握手必带 Origin，同源部署时它就是页面自身地址，不会出现在跨源白名单里；
+//     不豁免会导致单二进制同源部署的终端握手一律 403；
+//  2. 跨源请求（独立前端域名、开发服务器）按 server.allowed_origins 白名单校验；
+//  3. 无 Origin 的非浏览器客户端仅在 debug 模式放行。
+func wsOriginAllowed(origin, host string, allowed []string, allowEmpty bool) bool {
 	origin = strings.TrimSpace(origin)
 	if origin == "" {
 		return allowEmpty
+	}
+	if u, err := url.Parse(origin); err == nil && u.Host != "" && host != "" && strings.EqualFold(u.Host, host) {
+		return true
 	}
 	for _, o := range allowed {
 		if o == "*" || o == origin {
@@ -240,12 +248,24 @@ func (a *App) terminalIdleTimeout() time.Duration {
 	return time.Duration(a.Cfg.Remote.IdleTimeoutSeconds) * time.Second
 }
 
+// closeUpgradedWS 在 WS 已升级但会话尚未建立时下发关闭原因并关闭连接。
+// 浏览器 WebSocket API 读不到握手失败（4xx）的响应体，只有升级后通过 closed 控制帧
+// 才能把真实失败原因（如动态口令错误/已使用/锁定）显示到终端界面。
+func closeUpgradedWS(ws *websocket.Conn, reason string) {
+	payload, _ := json.Marshal(terminalMsg{Type: "closed", Reason: reason})
+	_ = ws.SetWriteDeadline(time.Now().Add(wsWriteWait))
+	_ = ws.WriteMessage(websocket.TextMessage, payload)
+	_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason))
+	_ = ws.Close()
+}
+
 // terminalWS GET /api/v1/servers/:id/terminal/ws?token=<JWT>[&otp=<code>]
 // 浏览器 WebSocket 无法自定义 Authorization 头，query 传 token 是各运维面板的通行做法；
 // 校验语义与 authRequired 完全一致（ParseToken → 用户存在 → TokenVersion → active）。
 func (a *App) terminalWS(c *gin.Context) {
-	// 校验顺序：认证 → 角色 → 服务器范围 → OTP → 功能开关 → 执行器模式 → 会话上限。
-	// 认证类检查永远在前，避免向未登录方泄露功能配置状态。
+	// 校验顺序：认证 → 角色 → 服务器范围 → 口令非空预检 → 功能开关 → 执行器模式 →
+	// 会话上限 → 升级 WS（来源校验）→ 生产口令校验 → SSH。认证类检查永远在前，
+	// 避免向未登录方泄露功能配置状态；携带口令的校验放在升级后，失败原因才能经 closed 帧下发。
 	user, err := a.authenticateToken(c.Query("token"))
 	if err != nil {
 		var ae *authError
@@ -256,6 +276,8 @@ func (a *App) terminalWS(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, CodeTokenInvalid, "登录已失效，请重新登录")
 		return
 	}
+	// 终端路由不走 authRequired，这里补写用户上下文，确保审计记录真实操作人。
+	c.Set(ctxUserKey, user)
 	if user.Role != model.RoleAdmin && user.Role != model.RoleDeployer {
 		forbidden(c, "当前角色无权使用浏览器终端")
 		return
@@ -272,13 +294,22 @@ func (a *App) terminalWS(c *gin.Context) {
 		return
 	}
 
+	otp := strings.TrimSpace(c.Query("otp"))
+	// 生产环境口令校验分两段：
+	//  - 空口令仍按 HTTP 401/1428 拒绝，保持既有握手契约（前端未填口令不会发起连接）；
+	//  - 携带口令时延后到 Upgrade 之后校验：这样口令错误/已使用/锁定能通过 closed 帧
+	//    返回真实原因，且来源校验（CheckOrigin）等升级前失败不会空耗一次性口令。
+	otpDeferred := false
 	otpVerified := false
 	if srv.Env == model.EnvProd {
-		if pass, msg := a.verifyStepUpOTP(user, c.Query("otp")); !pass {
-			fail(c, http.StatusUnauthorized, CodeOTPRequired, msg)
-			return
+		if otp == "" {
+			if pass, msg := a.verifyStepUpOTP(user, ""); !pass {
+				fail(c, http.StatusUnauthorized, CodeOTPRequired, msg)
+				return
+			}
+		} else {
+			otpDeferred = true
 		}
-		otpVerified = true
 	}
 
 	if !a.Cfg.Remote.TerminalEnabled {
@@ -312,14 +343,13 @@ func (a *App) terminalWS(c *gin.Context) {
 		ReadBufferSize:  4 << 10,
 		WriteBufferSize: 4 << 10,
 		CheckOrigin: func(r *http.Request) bool {
-			return wsOriginAllowed(r.Header.Get("Origin"), a.Cfg.Server.AllowedOrigins, a.Cfg.Server.Mode == "debug")
+			return wsOriginAllowed(r.Header.Get("Origin"), r.Host, a.Cfg.Server.AllowedOrigins, a.Cfg.Server.Mode == "debug")
 		},
 	}
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
-	releaseOnFail = false
 
 	// http.Server 的 WriteTimeout 会在连接上留下 deadline，劫持后不清掉，
 	// 长会话必然在超时点被内核掐断；探针实测见 docs wiki 09。
@@ -327,8 +357,22 @@ func (a *App) terminalWS(c *gin.Context) {
 		_ = nc.SetDeadline(time.Time{})
 	}
 
+	if otpDeferred {
+		if pass, msg := a.verifyStepUpOTP(user, otp); !pass {
+			reason := "生产环境二次认证失败：" + msg
+			if msg == "动态口令已使用" {
+				reason += "（动态口令一次性使用，请等待认证器刷新出下一个口令后重试）"
+			}
+			a.audit(c, "terminal.open", srv.Name, "fail", "", reason, false)
+			closeUpgradedWS(ws, reason)
+			return
+		}
+		otpVerified = true
+	}
+	releaseOnFail = false
+
 	ts := &terminalSession{
-		app:         a,
+		app: a,
 		// 会话收尾（shutdown 写审计）可能在 handler 返回后由读/写泵 goroutine 触发，
 		// gin.Context 届时已被回收，必须持有副本保证存活。
 		ginCtx:      c.Copy(),

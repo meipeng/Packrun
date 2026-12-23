@@ -24,6 +24,12 @@ const router = createRouter({
         },
         { path: 'servers', name: 'servers', component: () => import('@/views/ServersView.vue'), meta: { title: '服务器' } },
         {
+          path: 'databases',
+          name: 'databases',
+          component: () => import('@/views/DatabasesView.vue'),
+          meta: { title: '数据库', roles: ['admin'] },
+        },
+        {
           path: 'servers/:id/terminal',
           name: 'server-terminal',
           component: () => import('@/views/TerminalView.vue'),

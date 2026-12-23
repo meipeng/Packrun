@@ -279,6 +279,23 @@ type TaskStep struct {
 	FinishedAt *time.Time `json:"finishedAt"`
 }
 
+// DatabaseConnection 外部数据库连接配置（MySQL / PostgreSQL / Oracle / 达梦 / SQL Server）。
+// 密码经 AES-256-GCM 加密落库，永不回传明文。
+type DatabaseConnection struct {
+	ID             uint      `gorm:"primarykey" json:"id"`
+	Name           string    `gorm:"uniqueIndex;size:64;not null" json:"name"`
+	Type           string    `gorm:"size:16;default:mysql" json:"type"`
+	Host           string    `gorm:"size:128;not null" json:"host"`
+	Port           int       `gorm:"default:3306" json:"port"`
+	Username       string    `gorm:"size:64" json:"username"`
+	PasswordCipher string    `gorm:"type:text" json:"-"`
+	Database       string    `gorm:"size:128" json:"database"`
+	Remark         string    `gorm:"size:255" json:"remark"`
+	HasPassword    bool      `gorm:"-" json:"hasPassword"`
+	CreatedAt      time.Time `json:"createdAt"`
+	UpdatedAt      time.Time `json:"updatedAt"`
+}
+
 type AuditLog struct {
 	ID          uint      `gorm:"primarykey" json:"id"`
 	ActorID     uint      `gorm:"index" json:"actorId"`

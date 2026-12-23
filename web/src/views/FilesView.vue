@@ -1,8 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Back, Delete, Download, Folder, FolderAdd, Refresh, Upload as UploadIcon } from '@element-plus/icons-vue'
+import {
+  Back,
+  CaretRight,
+  Delete,
+  Download,
+  EditPen,
+  Folder,
+  FolderAdd,
+  FolderOpened,
+  Loading,
+  Refresh,
+  Upload as UploadIcon,
+  UploadFilled,
+} from '@element-plus/icons-vue'
 import { filesApi, serverApi, type FileEntry, type Server } from '@/api'
 
 const route = useRoute()
@@ -14,14 +27,81 @@ const path = ref('/')
 const entries = ref<FileEntry[]>([])
 const loading = ref(false)
 
+interface TreeDir {
+  path: string
+  name: string
+}
+
+interface TreeRow extends TreeDir {
+  depth: number
+  hasChildren: boolean
+  expanded: boolean
+  loading: boolean
+}
+
+const treeBoxRef = ref<HTMLElement | null>(null)
+/** 目录树子项缓存：path -> 子目录列表；undefined 表示尚未加载 */
+const dirChildren = ref<Record<string, TreeDir[] | undefined>>({})
+const expandedDirs = ref<Record<string, boolean>>({ '/': true })
+const loadingDirs = ref<Record<string, boolean>>({})
+/** 同一目录的并发加载去重（不参与渲染） */
+const dirPending = new Map<string, Promise<boolean>>()
+
 const uploadRef = ref()
 const uploading = ref(false)
 const uploadPct = ref(0)
 const uploadName = ref('')
+/** 本批上传的已完成数 / 总数（拖入多个文件时排队串行上传） */
+const uploadDone = ref(0)
+const uploadTotal = ref(0)
+const uploadLabel = computed(() => {
+  if (!uploadName.value) return ''
+  if (uploadTotal.value > 1) return `${uploadName.value}（${uploadDone.value}/${uploadTotal.value}）`
+  return uploadName.value
+})
 
 const otpInput = ref('')
 const otpVisible = ref(false)
-let pendingAction: ((otp: string) => Promise<void>) | null = null
+let otpResolve: ((otp: string) => void) | null = null
+let otpReject: ((err: Error) => void) | null = null
+
+/** 弹出生产环境动态口令框；用户取消时以「已取消」拒绝 */
+function askOTP(): Promise<string> {
+  otpInput.value = ''
+  otpVisible.value = true
+  return new Promise((resolve, reject) => {
+    otpResolve = resolve
+    otpReject = reject
+  })
+}
+
+const editVisible = ref(false)
+const editLoading = ref(false)
+const editSaving = ref(false)
+const editPath = ref('')
+const editName = ref('')
+const editContent = ref('')
+const editSize = ref(0)
+
+/** 在线编辑体积上限，与服务端 fileEditMaxBytes 保持一致 */
+const EDIT_MAX_BYTES = 256 * 1024
+
+/** 常见二进制扩展名：命中则不展示编辑按钮（服务端仍会做文本校验兜底） */
+const BINARY_EXTS = new Set([
+  '7z', 'apk', 'avi', 'bin', 'bmp', 'bz2', 'class', 'db', 'deb', 'dll', 'dmg', 'doc', 'docx',
+  'eot', 'exe', 'flac', 'gif', 'gz', 'ico', 'img', 'iso', 'jar', 'jpeg', 'jpg', 'mkv', 'mov',
+  'mp3', 'mp4', 'o', 'obj', 'odt', 'ogg', 'otf', 'pdf', 'png', 'ppt', 'pptx', 'pyc', 'rar',
+  'rpm', 'so', 'sqlite', 'sqlite3', 'tar', 'ttf', 'wav', 'wasm', 'webm', 'webp', 'woff',
+  'woff2', 'xls', 'xlsx', 'xz', 'zip',
+])
+
+function isEditable(item: FileEntry): boolean {
+  if (item.isDir || item.size > EDIT_MAX_BYTES) return false
+  const lower = item.name.toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  if (dot <= 0) return true
+  return !BINARY_EXTS.has(lower.slice(dot + 1))
+}
 
 const crumbs = computed(() => {
   const parts = path.value.split('/').filter(Boolean)
@@ -41,16 +121,103 @@ function sortEntries(list: FileEntry[]): FileEntry[] {
   })
 }
 
+function joinPath(dir: string, name: string): string {
+  if (dir === '/') return '/' + name
+  return dir.replace(/\/+$/, '') + '/' + name
+}
+
+function toTreeDirs(dirPath: string, list: FileEntry[]): TreeDir[] {
+  return list
+    .filter((item) => item.isDir)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((item) => ({ path: joinPath(dirPath, item.name), name: item.name }))
+}
+
+/** 路径的祖先链（含根与自身）：[/, /a, /a/b] */
+function ancestorPaths(target: string): string[] {
+  const list = ['/']
+  let acc = ''
+  for (const part of target.split('/').filter(Boolean)) {
+    acc += '/' + part
+    list.push(acc)
+  }
+  return list
+}
+
+/** 加载某个目录的子目录并写入树缓存；silent 用于同步选中路径时的后台补全 */
+async function fetchDirChildren(dirPath: string, opts?: { silent?: boolean }): Promise<boolean> {
+  if (dirChildren.value[dirPath] !== undefined) return true
+  const pending = dirPending.get(dirPath)
+  if (pending) return pending
+  loadingDirs.value[dirPath] = true
+  const task = (async () => {
+    try {
+      const data = await filesApi.list(id, dirPath)
+      dirChildren.value[data.path] = toTreeDirs(data.path, data.entries || [])
+      return true
+    } catch (e: any) {
+      if (!opts?.silent) ElMessage.error(e?.message || '读取目录失败')
+      return false
+    } finally {
+      loadingDirs.value[dirPath] = false
+      dirPending.delete(dirPath)
+    }
+  })()
+  dirPending.set(dirPath, task)
+  return task
+}
+
+/** 可见的树节点扁平列表：按展开状态递归展开子目录 */
+const treeRows = computed<TreeRow[]>(() => {
+  const rows: TreeRow[] = []
+  const walk = (dir: TreeDir, depth: number) => {
+    const children = dirChildren.value[dir.path]
+    const expanded = !!expandedDirs.value[dir.path]
+    const isLoading = !!loadingDirs.value[dir.path]
+    rows.push({
+      path: dir.path,
+      name: dir.name,
+      depth,
+      hasChildren: isLoading || children === undefined || children.length > 0,
+      expanded,
+      loading: isLoading,
+    })
+    if (!expanded || !children) return
+    for (const child of children) walk(child, depth + 1)
+  }
+  walk({ path: '/', name: '根目录' }, 0)
+  return rows
+})
+
+/** 让目录树展开到目标目录并滚动到可见位置 */
+async function syncTreeToPath(target: string) {
+  expandedDirs.value['/'] = true
+  const chain = ancestorPaths(target)
+  const ancestors = chain.slice(0, -1)
+  for (const dir of ancestors) expandedDirs.value[dir] = true
+  await Promise.all(ancestors.map((dir) => fetchDirChildren(dir, { silent: true })))
+  if (target === '/') {
+    await fetchDirChildren('/', { silent: true })
+  }
+  await nextTick()
+  treeBoxRef.value?.querySelector<HTMLElement>('.tree-row.active')?.scrollIntoView({ block: 'nearest' })
+}
+
 async function load() {
+  const target = path.value
   loading.value = true
+  loadingDirs.value[target] = true
   try {
-    const data = await filesApi.list(id, path.value)
+    const data = await filesApi.list(id, target)
     path.value = data.path
     entries.value = sortEntries(data.entries || [])
+    dirChildren.value[data.path] = toTreeDirs(data.path, data.entries || [])
+    void syncTreeToPath(data.path)
   } catch (e: any) {
     ElMessage.error(e.message)
   } finally {
     loading.value = false
+    loadingDirs.value[target] = false
   }
 }
 
@@ -60,9 +227,41 @@ function enter(item: FileEntry) {
   load()
 }
 
-function joinPath(dir: string, name: string): string {
-  if (dir === '/') return '/' + name
-  return dir.replace(/\/+$/, '') + '/' + name
+/** 刷新当前列表并重建目录树缓存（按当前路径重新展开） */
+function refresh() {
+  dirChildren.value = {}
+  expandedDirs.value = { '/': true }
+  load()
+}
+
+function selectTreeDir(row: TreeRow) {
+  if (row.path === path.value) return
+  path.value = row.path
+  load()
+}
+
+async function toggleTreeDir(row: TreeRow) {
+  if (!row.hasChildren) return
+  if (expandedDirs.value[row.path]) {
+    expandedDirs.value[row.path] = false
+    return
+  }
+  expandedDirs.value[row.path] = true
+  if (dirChildren.value[row.path] === undefined) {
+    const ok = await fetchDirChildren(row.path)
+    if (!ok) expandedDirs.value[row.path] = false
+  }
+}
+
+/** 目录被删除/重命名后清掉其子树缓存，避免残留旧节点 */
+function forgetTreeSubtree(target: string) {
+  const prefix = target + '/'
+  for (const key of Object.keys(dirChildren.value)) {
+    if (key === target || key.startsWith(prefix)) delete dirChildren.value[key]
+  }
+  for (const key of Object.keys(expandedDirs.value)) {
+    if (key === target || key.startsWith(prefix)) delete expandedDirs.value[key]
+  }
 }
 
 function fmtSize(item: FileEntry): string {
@@ -92,26 +291,30 @@ function withOTP(action: (otp?: string) => Promise<void>) {
     void action(undefined)
     return
   }
-  pendingAction = (otp) => action(otp)
-  otpInput.value = ''
-  otpVisible.value = true
+  askOTP()
+    .then((otp) => action(otp))
+    .catch((e: any) => {
+      if (e?.message && e.message !== '已取消') ElMessage.error(e.message)
+    })
 }
 
-async function submitOTP() {
+function submitOTP() {
   if (otpInput.value.length !== 6) {
     ElMessage.warning('请输入 6 位动态口令')
     return
   }
-  const action = pendingAction
+  const resolve = otpResolve
+  otpResolve = null
+  otpReject = null
   otpVisible.value = false
-  if (action) {
-    try {
-      await action(otpInput.value)
-    } catch (e: any) {
-      ElMessage.error(e.message)
-    }
-    pendingAction = null
-  }
+  resolve?.(otpInput.value)
+}
+
+function cancelOTP() {
+  const reject = otpReject
+  otpResolve = null
+  otpReject = null
+  reject?.(new Error('已取消'))
 }
 
 // ---------- 操作 ----------
@@ -145,6 +348,10 @@ function rename(item: FileEntry) {
       withOTP(async (otp) => {
         await filesApi.rename(id, from, to, otp)
         ElMessage.success('已重命名')
+        if (item.isDir) {
+          forgetTreeSubtree(from)
+          forgetTreeSubtree(to)
+        }
         load()
       })
     })
@@ -161,6 +368,7 @@ function remove(item: FileEntry) {
       withOTP(async (otp) => {
         await filesApi.remove(id, target, item.isDir, otp)
         ElMessage.success('已删除')
+        if (item.isDir) forgetTreeSubtree(target)
         load()
       })
     })
@@ -183,47 +391,218 @@ async function download(item: FileEntry) {
   }
 }
 
-async function onUploadChange(file: { raw?: File }) {
-  const raw = file.raw
-  if (!raw) return
-  const target = joinPath(path.value, raw.name)
-  uploading.value = true
-  uploadPct.value = 0
-  uploadName.value = raw.name
+async function openEdit(item: FileEntry) {
+  const target = joinPath(path.value, item.name)
+  editPath.value = target
+  editName.value = item.name
+  editContent.value = ''
+  editSize.value = item.size
+  editVisible.value = true
+  editLoading.value = true
   try {
-    await filesApi.upload(id, target, raw, {
-      otp: undefined,
-      onProgress: (loaded) => {
-        uploadPct.value = Math.round((loaded / raw.size) * 100)
-      },
-    })
-    ElMessage.success('上传完成')
-    load()
+    const data = await filesApi.read(id, target)
+    editContent.value = data.content
+    editSize.value = data.size
   } catch (e: any) {
-    if (e?.code === 1428) {
-      // 生产环境写操作要求 OTP：收集口令后重试整个上传
-      withOTP(async (otp) => {
-        await filesApi.upload(id, target, raw, {
-          otp,
-          onProgress: (loaded) => {
-            uploadPct.value = Math.round((loaded / raw.size) * 100)
-          },
-        })
-        ElMessage.success('上传完成')
-        load()
-      })
-    } else {
-      ElMessage.error(e?.message || '上传失败')
+    editVisible.value = false
+    ElMessage.error(e?.message || '读取文件失败')
+  } finally {
+    editLoading.value = false
+  }
+}
+
+function saveEdit() {
+  const target = editPath.value
+  withOTP(async (otp) => {
+    editSaving.value = true
+    try {
+      await filesApi.write(id, target, editContent.value, otp)
+      ElMessage.success('已保存')
+      editVisible.value = false
+      load()
+    } catch (e: any) {
+      ElMessage.error(e?.message || '保存失败')
+    } finally {
+      editSaving.value = false
+    }
+  })
+}
+
+// ---------- 上传：按钮选择与拖拽共用串行队列 ----------
+
+interface UploadTask {
+  file: File
+  dir: string
+}
+
+const uploadQueue: UploadTask[] = []
+let uploadRunning = false
+
+/** 排入上传队列；目标目录在入队时固定（拖拽落点即当前目录） */
+function enqueueUpload(files: File[], dir: string) {
+  if (!files.length) return
+  for (const file of files) uploadQueue.push({ file, dir })
+  uploadTotal.value += files.length
+  if (!uploadRunning) void runUploadQueue()
+}
+
+function sendUpload(task: UploadTask, otp?: string) {
+  const target = joinPath(task.dir, task.file.name)
+  const size = task.file.size
+  return filesApi.upload(id, target, task.file, {
+    otp,
+    onProgress: (loaded) => {
+      if (size > 0) uploadPct.value = Math.min(100, Math.round((loaded / size) * 100))
+    },
+  })
+}
+
+async function runUploadQueue() {
+  uploadRunning = true
+  uploading.value = true
+  let otp: string | undefined
+  let okCount = 0
+  let cancelled = false
+  let dirty = false
+  const failed: string[] = []
+  try {
+    while (uploadQueue.length) {
+      const task = uploadQueue.shift()!
+      uploadName.value = task.file.name
+      uploadPct.value = 0
+      uploadDone.value = uploadTotal.value - uploadQueue.length
+      try {
+        try {
+          await sendUpload(task, otp)
+        } catch (e: any) {
+          if (e?.code === 1428 && !otp) {
+            // 生产环境写操作要求 OTP：弹框一次，后续文件复用同一口令
+            otp = await askOTP()
+            uploadPct.value = 0
+            await sendUpload(task, otp)
+          } else {
+            throw e
+          }
+        }
+        okCount++
+        dirty = true
+      } catch (e: any) {
+        if (e?.message === '已取消') {
+          cancelled = true
+          break
+        }
+        failed.push(`${task.file.name}（${e?.message || '上传失败'}）`)
+      } finally {
+        if (!cancelled) uploadDone.value += 1
+      }
     }
   } finally {
+    // 取消后丢弃剩余任务，避免下次上传误带旧文件
+    uploadQueue.length = 0
+    uploadRunning = false
     uploading.value = false
     uploadPct.value = 0
     uploadName.value = ''
-    uploadRef.value?.clearFiles()
+    uploadTotal.value = 0
+    uploadDone.value = 0
+  }
+  if (dirty) await load()
+  if (cancelled) {
+    if (okCount) ElMessage.warning(`已取消上传，已完成 ${okCount} 个文件`)
+    else ElMessage.info('已取消上传')
+  } else if (failed.length) {
+    const names = failed.slice(0, 3).join('；')
+    ElMessage.error(
+      failed.length > 3
+        ? `上传失败：${names} 等 ${failed.length} 个文件`
+        : `上传失败：${names}`,
+    )
+  }
+  if (okCount && !cancelled) {
+    ElMessage.success(okCount === 1 ? '上传完成' : `已上传 ${okCount} 个文件`)
+  }
+}
+
+function onUploadChange(file: { raw?: File }) {
+  const raw = file.raw
+  if (!raw) return
+  enqueueUpload([raw], path.value)
+  uploadRef.value?.clearFiles()
+}
+
+// ---------- 拖拽本地文件上传到当前目录 ----------
+
+const dragActive = ref(false)
+let dragDepth = 0
+
+function dragHasFiles(e: DragEvent): boolean {
+  const types = e.dataTransfer?.types
+  return !!types && Array.from(types).includes('Files')
+}
+
+function onDragEnter(e: DragEvent) {
+  if (!dragHasFiles(e)) return
+  e.preventDefault()
+  dragDepth++
+  dragActive.value = true
+}
+
+function onDragOver(e: DragEvent) {
+  if (!dragHasFiles(e)) return
+  e.preventDefault()
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+}
+
+function onDragLeave(e: DragEvent) {
+  if (!dragHasFiles(e)) return
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragActive.value = false
+}
+
+function onDrop(e: DragEvent) {
+  if (!dragHasFiles(e)) return
+  e.preventDefault()
+  dragDepth = 0
+  dragActive.value = false
+  const dt = e.dataTransfer
+  if (!dt) return
+  const files: File[] = []
+  let skippedDirs = 0
+  const items = dt.items ? Array.from(dt.items) : []
+  if (items.length) {
+    for (const item of items) {
+      if (item.kind !== 'file') continue
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null
+      if (entry?.isDirectory) {
+        skippedDirs++
+        continue
+      }
+      const file = item.getAsFile()
+      if (file) files.push(file)
+    }
+  } else {
+    files.push(...Array.from(dt.files || []))
+  }
+  if (skippedDirs > 0) {
+    ElMessage.warning(`暂不支持拖拽上传文件夹，已跳过 ${skippedDirs} 个文件夹`)
+  }
+  if (!files.length) return
+  enqueueUpload(files, path.value)
+}
+
+/** 文件拖到拖放区外时阻止浏览器直接打开本地文件 */
+function preventWindowFileDrop(e: DragEvent) {
+  if (!dragHasFiles(e)) return
+  e.preventDefault()
+  if (e.type === 'drop') {
+    dragDepth = 0
+    dragActive.value = false
   }
 }
 
 onMounted(async () => {
+  window.addEventListener('dragover', preventWindowFileDrop)
+  window.addEventListener('drop', preventWindowFileDrop)
   try {
     server.value = await serverApi.get(id)
   } catch (e: any) {
@@ -232,6 +611,11 @@ onMounted(async () => {
     return
   }
   load()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('dragover', preventWindowFileDrop)
+  window.removeEventListener('drop', preventWindowFileDrop)
 })
 </script>
 
@@ -254,17 +638,16 @@ onMounted(async () => {
       </el-breadcrumb>
 
       <div class="files-actions">
-        <el-button :icon="Refresh" circle title="刷新" @click="load" />
+        <el-button :icon="Refresh" circle title="刷新" @click="refresh" />
         <el-button :icon="FolderAdd" circle title="新建文件夹" @click="mkdir" />
         <el-upload
           ref="uploadRef"
           :show-file-list="false"
           :auto-upload="false"
           :on-change="onUploadChange"
-          :disabled="uploading"
         >
           <el-button type="primary" :icon="UploadIcon" :loading="uploading">
-            {{ uploading ? `上传 ${uploadPct}%` : '上传' }}
+            {{ uploading ? (uploadTotal > 1 ? `上传中 ${uploadDone}/${uploadTotal}` : `上传 ${uploadPct}%`) : '上传' }}
           </el-button>
         </el-upload>
       </div>
@@ -275,41 +658,109 @@ onMounted(async () => {
       :percentage="uploadPct"
       :stroke-width="6"
       class="upload-bar"
-      :format="() => uploadName"
+      :format="() => uploadLabel"
     />
 
-    <div class="files-table pr-card">
-      <el-table v-loading="loading" :data="entries" size="default" empty-text="目录为空">
-        <el-table-column label="名称" min-width="220">
-          <template #default="{ row }">
-            <span class="file-name" :class="{ dir: row.isDir }" @click="enter(row)">
-              <el-icon v-if="row.isDir" color="#e6a23c"><Folder /></el-icon>
-              <span>{{ row.name }}</span>
+    <div
+      class="files-body"
+      :class="{ 'drag-active': dragActive }"
+      @dragenter="onDragEnter"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <div v-if="dragActive" class="drop-overlay">
+        <el-icon class="drop-icon"><UploadFilled /></el-icon>
+        <div class="drop-title">释放鼠标，上传到 {{ path }}</div>
+        <div class="drop-hint">支持同时拖入多个文件{{ uploading ? '，自动排队上传' : '' }}</div>
+      </div>
+
+      <aside class="files-tree pr-card">
+        <div class="tree-head">
+          <span class="tree-title">目录</span>
+          <span class="tree-path-text" :title="path">{{ path }}</span>
+        </div>
+        <div ref="treeBoxRef" class="tree-body">
+          <div
+            v-for="row in treeRows"
+            :key="row.path"
+            class="tree-row"
+            :class="{ active: row.path === path }"
+            :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
+            :title="row.path"
+            @click="selectTreeDir(row)"
+          >
+            <span
+              class="tree-toggle"
+              :class="{ leaf: !row.hasChildren, expanded: row.expanded && row.hasChildren }"
+              @click.stop="toggleTreeDir(row)"
+            >
+              <el-icon v-if="row.loading" class="is-loading"><Loading /></el-icon>
+              <el-icon v-else-if="row.hasChildren"><CaretRight /></el-icon>
             </span>
-          </template>
-        </el-table-column>
-        <el-table-column label="大小" width="110">
-          <template #default="{ row }">{{ fmtSize(row) }}</template>
-        </el-table-column>
-        <el-table-column label="权限" width="150">
-          <template #default="{ row }">
-            <span class="pr-mono">{{ row.mode }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="修改时间" width="180">
-          <template #default="{ row }">{{ fmtTime(row.modTime) }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="200" class-name="nowrap-col">
-          <template #default="{ row }">
-            <el-button v-if="!row.isDir" link type="primary" :icon="Download" @click="download(row)">下载</el-button>
-            <el-button link type="primary" @click="rename(row)">重命名</el-button>
-            <el-button link type="danger" :icon="Delete" @click="remove(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
+            <el-icon v-if="row.expanded" class="tree-folder" color="#e6a23c"><FolderOpened /></el-icon>
+            <el-icon v-else class="tree-folder" color="#e6a23c"><Folder /></el-icon>
+            <span class="tree-name">{{ row.name }}</span>
+          </div>
+        </div>
+      </aside>
+
+      <div class="files-table pr-card">
+        <el-table v-loading="loading" :data="entries" size="default" empty-text="目录为空">
+          <el-table-column label="名称" min-width="220">
+            <template #default="{ row }">
+              <span class="file-name" :class="{ dir: row.isDir }" @click="enter(row)">
+                <el-icon v-if="row.isDir" color="#e6a23c"><Folder /></el-icon>
+                <span>{{ row.name }}</span>
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="大小" width="110">
+            <template #default="{ row }">{{ fmtSize(row) }}</template>
+          </el-table-column>
+          <el-table-column label="权限" width="150">
+            <template #default="{ row }">
+              <span class="pr-mono">{{ row.mode }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="修改时间" width="180">
+            <template #default="{ row }">{{ fmtTime(row.modTime) }}</template>
+          </el-table-column>
+          <el-table-column label="操作" width="280" class-name="nowrap-col">
+            <template #default="{ row }">
+              <el-button v-if="isEditable(row)" link type="primary" :icon="EditPen" @click="openEdit(row)">编辑</el-button>
+              <el-button v-if="!row.isDir" link type="primary" :icon="Download" @click="download(row)">下载</el-button>
+              <el-button link type="primary" @click="rename(row)">重命名</el-button>
+              <el-button link type="danger" :icon="Delete" @click="remove(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
     </div>
 
-    <el-dialog v-model="otpVisible" title="生产环境二次认证" width="360" :close-on-click-modal="false">
+    <el-dialog v-model="editVisible" :title="`编辑 ${editName}`" width="760px" top="6vh" :close-on-click-modal="false">
+      <div v-loading="editLoading" class="edit-body">
+        <el-input
+          v-model="editContent"
+          type="textarea"
+          :autosize="{ minRows: 16, maxRows: 26 }"
+          class="edit-area"
+          placeholder="文件内容"
+          spellcheck="false"
+        />
+      </div>
+      <template #footer>
+        <div class="edit-footer">
+          <span class="edit-meta" :title="editPath">{{ editPath }} · {{ editSize }} 字节</span>
+          <div>
+            <el-button @click="editVisible = false">取消</el-button>
+            <el-button type="primary" :loading="editSaving" :disabled="editLoading" @click="saveEdit">保存</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="otpVisible" title="生产环境二次认证" width="360" :close-on-click-modal="false" @close="cancelOTP">
       <el-alert
         type="warning"
         :closable="false"
@@ -380,8 +831,150 @@ onMounted(async () => {
   width: 100%;
 }
 
+.files-body {
+  position: relative;
+  display: grid;
+  grid-template-columns: clamp(168px, 20vw, 256px) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.files-body.drag-active {
+  min-height: 200px;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px;
+  border: 2px dashed var(--pr-brand);
+  border-radius: 12px;
+  background: rgba(240, 245, 255, 0.94);
+  color: var(--pr-brand);
+  pointer-events: none;
+  text-align: center;
+}
+
+.drop-icon {
+  font-size: 34px;
+}
+
+.drop-title {
+  font-size: 15px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.drop-hint {
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.files-tree {
+  padding: 10px 8px 12px;
+  position: sticky;
+  top: 8px;
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+}
+
+.tree-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px 8px;
+}
+
+.tree-title {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: #4b5563;
+}
+
+.tree-path-text {
+  min-width: 0;
+  font-size: 11px;
+  color: #9aa1ae;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-body {
+  min-height: 60px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding-right: 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--pr-text);
+  user-select: none;
+}
+
+.tree-row:hover {
+  background: #f4f6fb;
+}
+
+.tree-row.active {
+  background: var(--pr-brand-soft);
+  border-color: #c9d9ff;
+  color: var(--pr-brand);
+  font-weight: 600;
+}
+
+.tree-toggle {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #9aa1ae;
+  cursor: pointer;
+}
+
+.tree-toggle.leaf {
+  cursor: default;
+}
+
+.tree-toggle .el-icon {
+  font-size: 12px;
+  transition: transform 0.15s ease;
+}
+
+.tree-toggle.expanded .el-icon:not(.is-loading) {
+  transform: rotate(90deg);
+}
+
+.tree-folder {
+  flex: none;
+  font-size: 15px;
+}
+
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .files-table {
   padding: 6px 8px;
+  min-width: 0;
 }
 
 .files-table :deep(.nowrap-col .cell) {
@@ -407,5 +1000,32 @@ onMounted(async () => {
 
 .otp-alert {
   margin-bottom: 14px;
+}
+
+.edit-body {
+  min-height: 200px;
+}
+
+.edit-area :deep(.el-textarea__inner) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.edit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.edit-meta {
+  color: #8a919f;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

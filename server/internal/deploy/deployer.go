@@ -84,13 +84,13 @@ type Deployer interface {
 	Deploy(ctx context.Context, req Request) error
 }
 
-// serverNamePattern 限制服务器名只能作为安全的目录片段使用。
-var serverNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+// serverNamePattern 限制服务器名只能作为安全的目录片段使用（额外允许中文汉字）。
+var serverNamePattern = regexp.MustCompile(`^[A-Za-z0-9._\p{Han}-]{1,64}$`)
 
-// ValidateServerName 校验服务器名称：仅允许字母、数字、点、下划线与连字符，且拒绝 . 和 ..。
+// ValidateServerName 校验服务器名称：仅允许中文、字母、数字、点、下划线与连字符，且拒绝 . 和 ..。
 func ValidateServerName(name string) error {
 	if !serverNamePattern.MatchString(name) || name == "." || name == ".." {
-		return errors.New("服务器名称仅支持字母、数字、点、下划线与连字符")
+		return errors.New("服务器名称仅支持中文、字母、数字、点、下划线与连字符")
 	}
 	return nil
 }

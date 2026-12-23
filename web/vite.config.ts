@@ -18,6 +18,8 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:9000',
         changeOrigin: true,
+        // 浏览器终端 WS 也走 /api 前缀，未开 ws 时代理只转发 HTTP 握手会直接失败
+        ws: true,
         rewrite: (p) => `/packrun${p}`,
       },
       '/healthz': { target: 'http://127.0.0.1:9000', changeOrigin: true },

@@ -3,6 +3,7 @@
 # 用法：
 #   ./start.sh                 后台启动（nohup 守护，PID/日志落在 server/data/ 下）
 #   ./start.sh --stop          停止后台实例
+#   ./start.sh --restart       重启后台实例（先停后起，一条命令完成）
 #   ./start.sh --status        查看后台实例状态
 #   ./start.sh --log           跟踪运行日志
 #   ./start.sh --foreground    前台启动（交给 systemd / supervisor 托管）
@@ -57,14 +58,17 @@ PACKRUN_BASE_PATH="$(normalize_base_path "$PACKRUN_BASE_PATH")"
 
 usage() {
   cat <<EOF
-用法: $0 [--daemon | --foreground | --stop | --status | --log | --print-nginx] [--help]
+用法: $0 [--daemon | --foreground | --stop | --restart | --status | --log | --print-nginx] [--help]
 
 运行方式：
   --daemon        后台启动（默认行为；nohup 守护，重启后需手动拉起）
   --foreground    前台启动（交给 systemd / supervisor 托管时用）
   --stop          停止后台实例
+  --restart       重启后台实例（先停后起；未运行时直接启动）
   --status        查看后台实例状态
   --log           跟踪运行日志（tail -f）
+
+参数可省略 -- 前缀（如 $0 restart、$0 stop、$0 status）
 
 可在脚本顶部直接修改，或用同名环境变量覆盖：
   PACKRUN_BIN            二进制路径（当前: ${PACKRUN_BIN}）
@@ -153,8 +157,8 @@ pid_alive() {
 start_daemon() {
   mkdir -p "$RUN_DIR/logs"
   if pid_alive; then
-    echo "已在后台运行（PID $(cat "$PID_FILE")）；如需重启请先执行 $0 --stop" >&2
-    exit 1
+    echo "已在后台运行（PID $(cat "$PID_FILE")）；如需重启请执行 $0 --restart" >&2
+    return 1
   fi
   rm -f "$PID_FILE"
   nohup "$PACKRUN_BIN" -config "$PACKRUN_CONFIG" >> "$LOG_FILE" 2>&1 &
@@ -165,11 +169,12 @@ start_daemon() {
     echo "启动失败，最近日志如下（完整日志: ${LOG_FILE}）：" >&2
     tail -n 20 "$LOG_FILE" >&2
     rm -f "$PID_FILE"
-    exit 1
+    return 1
   fi
   echo "后台启动成功（PID ${pid}）"
   echo "  日志:   $0 --log   （或 tail -f ${LOG_FILE}）"
   echo "  状态:   $0 --status"
+  echo "  重启:   $0 --restart"
   echo "  停止:   $0 --stop"
 }
 
@@ -177,7 +182,7 @@ stop_daemon() {
   if ! pid_alive; then
     echo "未在后台运行（或 PID 文件已过期）"
     rm -f "$PID_FILE"
-    exit 0
+    return 0
   fi
   local pid
   pid="$(cat "$PID_FILE")"
@@ -193,6 +198,60 @@ stop_daemon() {
   fi
   rm -f "$PID_FILE"
   echo "已停止（PID ${pid}）"
+}
+
+restart_daemon() {
+  # 先停后起放在同一条命令里，并且在脱离当前终端的独立会话中执行：
+  # 旧进程一停，经它转发的网页终端/SSH 会话会立刻断开，若在本进程里顺序执行
+  # stop && start，脚本会被 SIGHUP 带走，新实例永远起不来。
+  local self="$APP_ROOT/$(basename "${BASH_SOURCE[0]}")"
+  local log="$RUN_DIR/logs/restart.log"
+  local rc_file="$RUN_DIR/logs/restart.rc"
+  mkdir -p "$RUN_DIR/logs"
+  local before="none"
+  if pid_alive; then
+    before="$(cat "$PID_FILE")"
+    echo "重启后台实例（当前 PID ${before}）..."
+  else
+    echo "未在后台运行，直接启动..."
+  fi
+  : > "$log"
+  rm -f "$rc_file"
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$self" --restart-worker </dev/null >>"$log" 2>&1 &
+  else
+    nohup "$self" --restart-worker </dev/null >>"$log" 2>&1 &
+  fi
+
+  # 以 worker 写出结果文件为准：start_daemon 内部已做 1 秒存活校验，避免
+  # PID 文件刚写入就误报成功
+  local new_pid="" waited=0 worker_rc=""
+  while (( waited < 150 )); do
+    if [[ -f "$rc_file" ]]; then
+      worker_rc="$(cat "$rc_file" 2>/dev/null || true)"
+      break
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if [[ "$worker_rc" == "0" ]] && pid_alive; then
+    local cur
+    cur="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$cur" && "$cur" != "$before" ]]; then
+      new_pid="$cur"
+    fi
+  fi
+  rm -f "$rc_file"
+
+  if [[ -n "$new_pid" ]]; then
+    echo "重启成功（新 PID ${new_pid}）"
+    echo "  日志:   $self --log   （或 tail -f ${LOG_FILE}）"
+    echo "  状态:   $self --status"
+  else
+    echo "重启失败，重启过程日志（${log}）：" >&2
+    tail -n 20 "$log" >&2 || true
+    exit 1
+  fi
 }
 
 status_daemon() {
@@ -215,7 +274,7 @@ tail_log() {
 
 run_mode="daemon"
 case "${1:-}" in
-  --print-nginx)
+  --print-nginx | print-nginx)
     print_nginx
     exit 0
     ;;
@@ -223,21 +282,27 @@ case "${1:-}" in
     usage
     exit 0
     ;;
-  --foreground | -f)
+  --foreground | -f | foreground)
     run_mode="foreground"
     ;;
-  -d | --daemon | "")
+  -d | --daemon | daemon | "")
     run_mode="daemon"
     ;;
-  --stop)
+  --stop | stop)
     stop_daemon
     exit 0
     ;;
-  --status)
+  --restart | restart)
+    run_mode="restart"
+    ;;
+  --restart-worker)
+    run_mode="restart-worker"
+    ;;
+  --status | status)
     status_daemon
     exit 0
     ;;
-  --log)
+  --log | log)
     tail_log
     exit 0
     ;;
@@ -275,13 +340,30 @@ fi
 # 固定工作目录，保证配置中的 ./data/... 相对路径落在 server/ 下。
 cd "$APP_ROOT/server"
 
+if [[ "$run_mode" == "restart-worker" ]]; then
+  # 独立会话中的重启执行体：忽略 SIGHUP，顺序完成停止旧实例与启动新实例
+  trap '' HUP
+  rc=0
+  stop_daemon || rc=$?
+  if [[ "$rc" == "0" ]]; then
+    start_daemon || rc=$?
+  fi
+  echo "$rc" > "$RUN_DIR/logs/restart.rc"
+  exit "$rc"
+fi
+
+if [[ "$run_mode" == "restart" ]]; then
+  restart_daemon
+  exit 0
+fi
+
 echo "Packrun 启动（${run_mode}）"
 echo "  二进制:   $PACKRUN_BIN"
 echo "  配置:     $PACKRUN_CONFIG"
 if [[ -n "$PACKRUN_ADDR_SET" ]]; then
-  echo "  监听:     $PACKRUN_ADDR（环境变量）"
+  echo "  监听:     ${PACKRUN_ADDR}（环境变量）"
 else
-  echo "  监听:     config.yaml 的 server.addr（默认 $PACKRUN_ADDR）"
+  echo "  监听:     config.yaml 的 server.addr（默认 ${PACKRUN_ADDR}）"
 fi
 echo "  部署路径: $PACKRUN_BASE_PATH"
 echo "  本机访问: http://127.0.0.1:${PACKRUN_ADDR##*:}${PACKRUN_BASE_PATH%/}/"

@@ -1,10 +1,12 @@
 package deploy
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -85,6 +88,10 @@ func (d *SSHDeployer) Deploy(ctx context.Context, req Request) (retErr error) {
 		return err
 	}
 	defer client.Close()
+	// 保活：长耗时步骤（上传/解包/脚本）可能长时间无输出，经 NAT 或 SSH 反向隧道时
+	// 空闲连接会被中间设备回收，表现为偶发「远程命令超时」或 EOF。
+	stopKeepalive := startSSHKeepalive(client)
+	defer stopKeepalive()
 
 	req.Hooks.logf(fmt.Sprintf("已连接 %s@%s:%d", req.Server.Username, req.Server.Host, req.Server.Port))
 	remote := &remoteExec{client: client, timeout: 15 * time.Minute}
@@ -367,7 +374,14 @@ func (d *SSHDeployer) Deploy(ctx context.Context, req Request) (retErr error) {
 	return nil
 }
 
-// runRemoteScript 以 base64 传递脚本内容，在目标目录内按超时与执行身份运行。
+// runRemoteScript 在目标部署目录内执行脚本：
+//   - 脚本先 base64 解码落成临时文件再交给解释器，不再用管道喂给 sh，
+//     保留 shebang（bash 脚本不再被 dash 误执行），也避免脚本内读 stdin 吃掉脚本内容；
+//   - 无 shebang 时优先 bash（目标机未安装则回退 sh）；
+//   - 以登录 shell（bash -l / sh -l）启动，尽量还原人工登录时的 PATH 等环境；
+//   - 输出逐行实时回传并实时写库，同时下发 keepalive，长脚本不会看起来像卡死；
+//   - 脚本输出落远程日志文件再由 tail 转出，脚本拉起的后台进程不会占住 SSH 会话导致挂起；
+//   - 外层等待时间跟随脚本 TimeoutSec（原固定 15 分钟会误杀配置了更长超时的脚本）。
 func runRemoteScript(ctx context.Context, remote *remoteExec, srv model.Server, target string, hooks Hooks, script *model.Script) error {
 	timeout := script.TimeoutSec
 	if timeout <= 0 {
@@ -377,23 +391,132 @@ func runRemoteScript(ctx context.Context, remote *remoteExec, srv model.Server, 
 	for _, line := range strings.Split(strings.TrimSpace(script.Content), "\n") {
 		hooks.logf("  | " + line)
 	}
-	encoded := base64.StdEncoding.EncodeToString([]byte(script.Content))
-	inner := fmt.Sprintf("echo %s | base64 -d | sh", encoded)
-	if script.RunAs != "" && script.RunAs != srv.Username {
-		inner = fmt.Sprintf("sudo -n -u %s sh -c %s", shellQuote(script.RunAs), shellQuote(inner))
-	}
-	cmd := fmt.Sprintf("cd %s && timeout %d sh -c %s", shellQuote(target), timeout, shellQuote(inner))
-	out, err := remote.run(ctx, cmd)
-	if out != "" {
-		for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
-			hooks.logf("  | " + line)
-		}
-	}
+	cmd := buildRemoteScriptCommand(script, srv, target, timeout)
+	limit := time.Duration(timeout)*time.Second + 30*time.Second
+	out, err := remote.runStream(ctx, cmd, limit, func(line string) {
+		hooks.logf("  | " + line)
+	})
 	if err != nil {
-		return fmt.Errorf("脚本「%s」执行失败: %w", script.Name, err)
+		var ee *ssh.ExitError
+		if errors.As(err, &ee) {
+			switch ee.ExitStatus() {
+			case 124:
+				return fmt.Errorf("脚本「%s」执行超时（超过 %ds）: %w", script.Name, timeout, err)
+			case 127:
+				return fmt.Errorf("脚本「%s」执行失败：命令或解释器不存在（退出码 127）: %w%s", script.Name, err, lastOutputHint(out))
+			default:
+				return fmt.Errorf("脚本「%s」执行失败（退出码 %d）: %w", script.Name, ee.ExitStatus(), err)
+			}
+		}
+		return fmt.Errorf("脚本「%s」执行失败: %w%s", script.Name, err, lastOutputHint(out))
 	}
 	hooks.logf(fmt.Sprintf("脚本「%s」执行完成", script.Name))
 	return nil
+}
+
+// lastOutputHint 在错误信息末尾附带一小段末尾输出，任务列表里也能直接看到失败线索。
+func lastOutputHint(out string) string {
+	out = strings.TrimSpace(out)
+	if out == "" {
+		return ""
+	}
+	const maxLen = 400
+	if len(out) > maxLen {
+		out = "…" + out[len(out)-maxLen:]
+	}
+	return "；输出末尾：" + out
+}
+
+// buildRemoteScriptCommand 生成远程执行命令：脚本内容 base64 解码为临时文件后，
+// 按 shebang 选择解释器执行；RunAs 与 SSH 用户不同时通过 sudo -n 切换。
+func buildRemoteScriptCommand(script *model.Script, srv model.Server, target string, timeout int) string {
+	interp := parseScriptInterpreter(script.Content)
+	encoded := base64.StdEncoding.EncodeToString([]byte(script.Content))
+
+	mode := "600"
+	if script.RunAs != "" && script.RunAs != srv.Username {
+		mode = "644"
+	}
+
+	var selectShell string
+	switch {
+	case interp == "":
+		// 未声明 shebang：优先 bash（脚本常用 pipefail 等 bash 语法），缺失时回退 sh。
+		selectShell = `if command -v bash >/dev/null 2>&1; then PB_BIN="bash -l"; elif command -v sh >/dev/null 2>&1; then PB_BIN="sh"; else echo "目标机未找到 bash/sh 解释器" >&2; rm -f "$SF"; exit 127; fi`
+	default:
+		// shebang 指定了 /usr/bin/env 时允许缺省查找；显式路径按 basename 用 command -v 查找，
+		// 这样不同发行版路径差异（/bin 与 /usr/bin 合并）不会误伤。
+		// bash 以登录 shell 启动以加载 profile 中的 PATH；sh 不假设支持非标准的 -l。
+		args := ""
+		if interp == "bash" {
+			args = " -l"
+		}
+		selectShell = fmt.Sprintf(`command -v %s >/dev/null 2>&1 || { echo "脚本声明需要解释器 %s，但目标机未找到" >&2; rm -f "$SF"; exit 127; }; PB_BIN=%s`,
+			shellQuote(interp), interp, shellQuote(interp+args))
+	}
+
+	runPrefix := "$PB_BIN"
+	if script.RunAs != "" && script.RunAs != srv.Username {
+		runPrefix = "sudo -n -u " + shellQuote(script.RunAs) + " $PB_BIN"
+	}
+
+	return fmt.Sprintf(`SF=$(mktemp /tmp/packrun-script.XXXXXX) || { echo "创建远程脚本临时文件失败" >&2; exit 1; }
+LOG="${SF}.log"
+echo %s | base64 -d > "$SF" || { echo "脚本内容解码失败" >&2; rm -f "$SF"; exit 1; }
+chmod %s "$SF"
+cd %s || { rm -f "$SF"; exit 1; }
+%s
+# 脚本输出写入远程日志文件，后台子进程（如 update.sh 用 nohup 拉起的 java）只继承日志文件 fd，
+# 不再占住 SSH 会话的 stdout/stderr：否则脚本主进程早已结束，会话仍要等到超时才关闭。
+case "$(tail --version 2>/dev/null)" in
+  *GNU*)
+    timeout -k 5 %d %s "$SF" > "$LOG" 2>&1 < /dev/null &
+    PB_CHILD=$!
+    tail -n +1 -f --pid="$PB_CHILD" "$LOG" 2>/dev/null &
+    PB_TAIL=$!
+    wait "$PB_CHILD"; rc=$?
+    wait "$PB_TAIL" 2>/dev/null
+    ;;
+  *)
+    timeout -k 5 %d %s "$SF" > "$LOG" 2>&1 < /dev/null
+    rc=$?
+    cat "$LOG" 2>/dev/null
+    ;;
+esac
+rm -f "$SF" "$LOG"
+exit $rc`, encoded, mode, shellQuote(target), selectShell,
+		timeout, runPrefix, timeout, runPrefix)
+}
+
+// parseScriptInterpreter 从 shebang 解析解释器命令名：
+//   - "#!/bin/bash" → "bash"；
+//   - "#!/usr/bin/env bash" / "#!/usr/bin/env -S bash -e" → "bash"；
+//   - 无 shebang（或不是 #! 开头）→ ""，表示由执行器默认选择。
+func parseScriptInterpreter(content string) string {
+	line := content
+	if i := strings.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	line = strings.TrimSpace(strings.TrimPrefix(line, "\ufeff")) // 去掉可能的 UTF-8 BOM 与 \r
+	if !strings.HasPrefix(line, "#!") {
+		return ""
+	}
+	fields := strings.Fields(strings.TrimPrefix(line, "#!"))
+	if len(fields) == 0 {
+		return ""
+	}
+	first := filepath.Base(fields[0])
+	if first == "env" {
+		// 跳过 env 的选项（如 -S）与 KEY=VAL，取第一个像命令名的参数。
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") || strings.Contains(f, "=") {
+				continue
+			}
+			return filepath.Base(f)
+		}
+		return ""
+	}
+	return first
 }
 
 // restoreRemoteBackupCommand 用备份目录换回目标目录。
@@ -702,9 +825,125 @@ func ScanLocalSSHKeys() (LocalSSHKeyScan, error) {
 
 // ---------- 远程执行辅助 ----------
 
+// keepaliveInterval 部署期间向目标机发送 keepalive 请求的间隔。
+var keepaliveInterval = 30 * time.Second
+
+// startSSHKeepalive 在部署期间周期发送 keepalive@openssh.com 全局请求：
+// 长步骤（大包上传、长时间无输出的脚本）即使没有业务流量，也能让 NAT / 反向隧道
+// 与 sshd 保持连接活跃，避免空闲超时导致「远程命令超时」或连接被重置。
+func startSSHKeepalive(client *ssh.Client) func() {
+	stop := make(chan struct{})
+	var once sync.Once
+	go func() {
+		ticker := time.NewTicker(keepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				// 服务端可能不支持该扩展，返回 false 属正常；只有连接层错误才停止。
+				// 不等待本轮请求返回：对端失联导致 SendRequest 阻塞时，由调用方关闭连接解除。
+				if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return func() { once.Do(func() { close(stop) }) }
+}
+
 type remoteExec struct {
 	client  *ssh.Client
 	timeout time.Duration
+}
+
+// maxRemoteScriptOutput 错误提示与日志缓冲保留的最大远程输出字节数。
+const maxRemoteScriptOutput = 64 << 10
+
+// runStream 执行远程命令并把 stdout/stderr 逐行实时回调给 onLine。
+// limit 为外层等待上限（<=0 时用 remoteExec.timeout）；超时后会尝试杀死会话并关闭通道。
+// 返回的完整输出仅保留头部 maxRemoteScriptOutput 字节，避免超长输出撑爆内存。
+func (r *remoteExec) runStream(ctx context.Context, cmd string, limit time.Duration, onLine func(string)) (string, error) {
+	if limit <= 0 {
+		limit = r.timeout
+	}
+	session, err := r.client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		_ = session.Close()
+		return "", err
+	}
+	stderr, err := session.StderrPipe()
+	if err != nil {
+		_ = session.Close()
+		return "", err
+	}
+	if err := session.Start(cmd); err != nil {
+		_ = session.Close()
+		return "", err
+	}
+
+	var mu sync.Mutex
+	var out strings.Builder
+	appendLine := func(line string) {
+		mu.Lock()
+		if remain := maxRemoteScriptOutput - out.Len(); remain > 0 {
+			if len(line) > remain {
+				line = line[:remain]
+			}
+			out.WriteString(line)
+			out.WriteByte('\n')
+		}
+		mu.Unlock()
+		if onLine != nil {
+			onLine(line)
+		}
+	}
+	snapshot := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return out.String()
+	}
+
+	var wg sync.WaitGroup
+	readLines := func(rd io.Reader) {
+		defer wg.Done()
+		sc := bufio.NewScanner(rd)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for sc.Scan() {
+			appendLine(sc.Text())
+		}
+		// 读取剩余内容（超长行/非法行），至少保证管道被读完，不阻塞 session 结束。
+		_, _ = io.Copy(io.Discard, rd)
+	}
+	wg.Add(2)
+	go readLines(stdout)
+	go readLines(stderr)
+
+	done := make(chan error, 1)
+	go func() {
+		wg.Wait()
+		done <- session.Wait()
+	}()
+
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		return snapshot(), ctx.Err()
+	case <-timer.C:
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		return snapshot(), fmt.Errorf("远程命令超时（超过 %s）", limit)
+	case err := <-done:
+		return snapshot(), err
+	}
 }
 
 func (r *remoteExec) run(ctx context.Context, cmd string) (string, error) {

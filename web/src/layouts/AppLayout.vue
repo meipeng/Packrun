@@ -2,7 +2,10 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  Coin,
   Document,
+  Expand,
+  Fold,
   Folder,
   List,
   Monitor,
@@ -19,11 +22,13 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const deployMode = ref('')
+const collapsed = ref(false)
 
 const menu = computed(() => {
   const items = [
     { path: '/', label: '概览', icon: Odometer },
     { path: '/servers', label: '服务器', icon: Monitor },
+    { path: '/databases', label: '数据库', icon: Coin, roles: ['admin'] },
     { path: '/projects', label: '项目工作台', icon: Folder, roles: ['admin', 'deployer'] },
     { path: '/deploy', label: '部署向导', icon: UploadFilled, roles: ['admin', 'deployer'] },
     { path: '/tasks', label: '任务', icon: List },
@@ -62,23 +67,31 @@ function onCommand(cmd: string) {
 
 <template>
   <el-container class="layout">
-    <el-aside width="230px" class="aside">
+    <el-aside :width="collapsed ? '64px' : '230px'" class="aside" :class="{ collapsed }">
       <div class="brand">
         <div class="brand-mark">P</div>
-        <div>
+        <div v-show="!collapsed" class="brand-text">
           <div class="brand-name">Packrun</div>
           <div class="brand-sub">上传部署控制台</div>
         </div>
+        <el-button
+          class="collapse-btn"
+          :icon="collapsed ? Expand : Fold"
+          text
+          circle
+          :title="collapsed ? '展开侧栏' : '收起侧栏'"
+          @click="collapsed = !collapsed"
+        />
       </div>
 
-      <el-menu :default-active="activeMenu" router class="menu">
+      <el-menu :default-active="activeMenu" router class="menu" :collapse="collapsed" :collapse-transition="false">
         <el-menu-item v-for="item in menu" :key="item.path" :index="item.path">
           <el-icon><component :is="item.icon" /></el-icon>
           <span>{{ item.label }}</span>
         </el-menu-item>
       </el-menu>
 
-      <div class="aside-foot">
+      <div v-show="!collapsed" class="aside-foot">
         <div class="mode-chip" :class="deployMode">
           {{ deployMode === 'ssh' ? 'SSH 远程执行' : deployMode === 'local' ? '本地沙箱模式' : '未连接' }}
         </div>
@@ -128,6 +141,11 @@ function onCommand(cmd: string) {
   display: flex;
   flex-direction: column;
   padding: 18px 14px;
+  transition: width 0.2s ease;
+}
+
+.aside.collapsed {
+  padding: 18px 0;
 }
 
 .brand {
@@ -135,6 +153,21 @@ function onCommand(cmd: string) {
   align-items: center;
   gap: 10px;
   padding: 4px 8px 18px;
+}
+
+.aside.collapsed .brand {
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0 14px;
+}
+
+.collapse-btn {
+  margin-left: auto;
+  color: var(--pr-sub);
+}
+
+.aside.collapsed .collapse-btn {
+  margin-left: 0;
 }
 
 .brand-mark {

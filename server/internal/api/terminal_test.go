@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/packrun/packrun/internal/auth"
 	"github.com/packrun/packrun/internal/config"
 	"github.com/packrun/packrun/internal/deploy"
@@ -209,6 +211,67 @@ func TestTerminalWSRejectsProdWithoutOTP(t *testing.T) {
 	assertRemoteFailure(t, resp, http.StatusUnauthorized, CodeOTPRequired)
 }
 
+// 生产环境口令错误/已使用必须通过升级后的 closed 控制帧返回真实原因
+// （浏览器读不到握手失败响应体），且失败后不泄漏会话额度、审计记录真实操作人。
+func TestTerminalWSProdOTPFailureDeliversClosedReason(t *testing.T) {
+	app, server, env := newTerminalTestEnv(t)
+	app.SSH = fakeSSHForTerminal()
+	srv := env.mustServer(t, "srv-prod-otp", model.EnvProd)
+	u := env.mustUser(t, "otpreuse", model.RoleAdmin, "*", "active")
+	secret := mustOTPSecret(t)
+	if err := env.db.Model(&model.User{}).Where("id = ?", u.ID).
+		Updates(map[string]any{"otp_enabled": true, "otp_secret": secret, "last_otp_step": 0}).Error; err != nil {
+		t.Fatalf("绑定 OTP 失败: %v", err)
+	}
+	code, err := auth.GenerateOTP(secret, time.Now(), app.Cfg.Auth.OTPPeriod)
+	if err != nil {
+		t.Fatalf("生成动态口令失败: %v", err)
+	}
+	// 模拟该口令已在登录或上一次终端尝试中被消费
+	var loaded model.User
+	if err := env.db.First(&loaded, u.ID).Error; err != nil {
+		t.Fatalf("加载用户失败: %v", err)
+	}
+	if passed, msg := app.verifyStepUpOTP(&loaded, code); !passed {
+		t.Fatalf("预消费动态口令失败: %s", msg)
+	}
+
+	token := env.mustToken(t, u)
+	wsURL := "ws" + strings.TrimPrefix(env.terminalURL(token, srv.ID), "http") + "&otp=" + code
+	header := http.Header{}
+	header.Set("Origin", server.URL)
+	ws, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("口令失败应升级后以 closed 帧返回原因，实际握手失败: %v (status=%d)", err, status)
+	}
+	defer ws.Close()
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := ws.ReadMessage()
+	if err != nil {
+		t.Fatalf("读取 closed 帧失败: %v", err)
+	}
+	if !strings.Contains(string(raw), "动态口令已使用") {
+		t.Fatalf("closed 帧应包含口令已使用原因，实际: %s", raw)
+	}
+
+	var log model.AuditLog
+	if err := env.db.Where("action = ? AND result = ?", "terminal.open", "fail").Last(&log).Error; err != nil {
+		t.Fatalf("缺少失败审计: %v", err)
+	}
+	if log.Actor != "otpreuse" || !strings.Contains(log.Detail, "动态口令已使用") {
+		t.Fatalf("审计未记录真实操作人或口令原因: %+v", log)
+	}
+	// 会话额度已释放
+	if !app.termSessions.acquire(u.ID, 1) {
+		t.Fatalf("口令校验失败后应释放会话额度")
+	}
+	app.termSessions.release(u.ID)
+}
+
 func TestTerminalSessionLimit(t *testing.T) {
 	app, _, _ := newSecurityTestEnv(t)
 	app.Cfg.Remote = remoteTestConfig()
@@ -234,19 +297,68 @@ func TestTerminalSessionLimit(t *testing.T) {
 
 func TestWSOriginAllowed(t *testing.T) {
 	allowed := []string{"https://deploy.example.com"}
+	host := "packrun.example.com:9000"
 	cases := []struct {
-		origin  string
-		debug   bool
-		want    bool
+		origin string
+		host   string
+		debug  bool
+		want   bool
 	}{
-		{"https://deploy.example.com", false, true},
-		{"https://evil.example.com", false, false},
-		{"", false, false}, // release 下无 Origin 的非浏览器客户端拒绝
-		{"", true, true},   // debug 下放行，便于本地工具调试
+		{"https://deploy.example.com", host, false, true},      // 跨源白名单
+		{"http://packrun.example.com:9000", host, false, true}, // 同源（大小写不敏感）
+		{"http://PACKRUN.example.com:9000", host, false, true},
+		{"https://evil.example.com", host, false, false},        // 跨源非白名单
+		{"http://packrun.example.com:9001", host, false, false}, // 同主机不同端口不算同源
+		{"null", host, false, false},                            // 沙箱/文件页
+		{"", host, false, false},                                // release 下无 Origin 的非浏览器客户端拒绝
+		{"", host, true, true},                                  // debug 下放行，便于本地工具调试
 	}
 	for _, tc := range cases {
-		if got := wsOriginAllowed(tc.origin, allowed, tc.debug); got != tc.want {
-			t.Fatalf("wsOriginAllowed(%q, debug=%v) = %v，期望 %v", tc.origin, tc.debug, got, tc.want)
+		if got := wsOriginAllowed(tc.origin, tc.host, allowed, tc.debug); got != tc.want {
+			t.Fatalf("wsOriginAllowed(%q, host=%q, debug=%v) = %v，期望 %v",
+				tc.origin, tc.host, tc.debug, got, tc.want)
 		}
+	}
+}
+
+// 同源部署（应用自带前端 + API 同域）时浏览器 WS 握手带页面 Origin：
+// 它不在跨源白名单里，但必须被放行，否则终端永久 403、前端只看到「连接已断开」。
+func TestTerminalWSAllowsSameOriginHandshake(t *testing.T) {
+	app, server, env := newTerminalTestEnv(t)
+	app.SSH = &deploy.SSHDeployer{}
+	srv := env.mustServer(t, "same-origin", model.EnvDev)
+	if err := env.db.Model(srv).Update("credential_ref", "env:PACKRUN_TEST_UNSET_KEY").Error; err != nil {
+		t.Fatalf("更新凭据引用失败: %v", err)
+	}
+	u := env.mustUser(t, "origin-user", model.RoleAdmin, "*", "active")
+	token := env.mustToken(t, u)
+
+	// 确认跨源白名单里没有同源地址（确保走的是同源豁免分支）
+	for _, o := range app.Cfg.Server.AllowedOrigins {
+		if o == server.URL {
+			t.Fatalf("测试前提错误：allowed_origins 不应包含同源地址")
+		}
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(env.terminalURL(token, srv.ID), "http")
+	header := http.Header{}
+	header.Set("Origin", server.URL)
+	ws, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		t.Fatalf("同源 WS 握手应被放行，实际失败: %v (status=%d)", err, code)
+	}
+	_ = ws.Close()
+
+	// 反证：非白名单跨源仍必须被拒（403）
+	evil := http.Header{}
+	evil.Set("Origin", "https://evil.example.com")
+	if _, resp, err := websocket.DefaultDialer.Dial(wsURL, evil); err == nil {
+		t.Fatalf("非白名单跨源握手不应成功")
+	} else if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("非白名单跨源应返回 403，实际 resp=%v err=%v", resp, err)
 	}
 }
